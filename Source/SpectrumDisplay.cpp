@@ -1263,25 +1263,34 @@ void SpectrumDisplay::drawHoverTooltip (juce::Graphics& g) const
 
     const juce::String freqText = formatFrequency (freq);
 
-    const int paddingX   = juce::roundToInt (6.0f  * scale);
-    const int paddingY   = juce::roundToInt (6.0f  * scale);
+    const int paddingX   = juce::roundToInt (6.0f * scale);
+    const int paddingY   = juce::roundToInt (6.0f * scale);
     const int lineHeight = juce::roundToInt (14.0f * scale);
-    const int dotRadius  = juce::roundToInt (3.0f  * scale);
+    const int dotRadius  = juce::roundToInt (3.0f * scale);
+    const int dotGap     = juce::roundToInt (4.0f * scale);
+    const int labelGap   = juce::roundToInt (4.0f * scale);
+    const int endGap     = juce::roundToInt (3.0f * scale);
+    const int dotColumn  = dotRadius * 2 + dotGap;
 
-    
+    // Use one font instance for measuring and drawing so the boxes are
+    // guaranteed to fit their contents at every UI scale.
+    const juce::Font tooltipFont (juce::FontOptions (11.0f * scale, juce::Font::bold));
 
-       const int numLines = showDetails ? 3 : 1;
+    auto textWidth = [&tooltipFont] (const juce::String& text)
+    {
+        return juce::GlyphArrangement::getStringWidthInt (tooltipFont, text);
+    };
+
+    const int numLines = showDetails ? 3 : 1;
 
     juce::String dawText;
     juce::String refText;
 
-    // Fixed widths — one for the frequency-only tooltip, one for the
-    // full tooltip with peak values. Both are sized to comfortably fit
-    // the widest content (e.g. "20000.0 Hz" and "DAW -60.0 dB").
-    constexpr int freqOnlyContentWidth = 50;
-    constexpr int detailsContentWidth  = 90;
+    // The label column is shared by both value lines and sized to the
+    // wider of the two labels so the values stay aligned.
+    const int labelWidth = juce::jmax (textWidth ("DAW"), textWidth ("Ref"));
 
-    int contentWidth = freqOnlyContentWidth;
+    int contentWidth = 0;
 
     if (showDetails)
     {
@@ -1296,7 +1305,20 @@ void SpectrumDisplay::drawHoverTooltip (juce::Graphics& g) const
         refText = refSilent ? juce::String ("-")
                             : juce::String (refDb + tilt, 1) + " dB";
 
-        contentWidth = detailsContentWidth;
+        // Size the value column for the widest string it can ever show
+        // ("-119.0 dB" is the meter floor) so the box does not resize
+        // while the held peaks drift during the hover.
+        const int valueWidth = juce::jmax (textWidth ("-119.0 dB"),
+                                           juce::jmax (textWidth (dawText),
+                                                       textWidth (refText)));
+
+        contentWidth = dotColumn + dotGap + labelWidth + labelGap
+                     + valueWidth + endGap;
+    }
+    else
+    {
+        // The collapsed tooltip is only as wide as its frequency label.
+        contentWidth = textWidth (freqText) + endGap;
     }
 
     const int boxWidth  = contentWidth + paddingX * 2;
@@ -1322,7 +1344,7 @@ void SpectrumDisplay::drawHoverTooltip (juce::Graphics& g) const
 
     auto contentArea = box.reduced (paddingX, paddingY);
 
-    g.setFont (juce::FontOptions (11.0f * scale, juce::Font::bold));
+    g.setFont (tooltipFont);
 
     {
         auto line1 = contentArea.removeFromTop (lineHeight);
@@ -1340,20 +1362,22 @@ void SpectrumDisplay::drawHoverTooltip (juce::Graphics& g) const
                                   const juce::String& label,
                                   const juce::String& valueText)
         {
-            auto dotArea = line.removeFromLeft (dotRadius * 2 + 4);
+            auto dotArea = line.removeFromLeft (dotColumn);
             g.setColour (dotColour);
             g.fillEllipse ((float) dotArea.getX() + 2.0f,
                            (float) line.getCentreY() - (float) dotRadius,
                            (float) dotRadius * 2.0f,
                            (float) dotRadius * 2.0f);
 
-            line.removeFromLeft (4);
+            line.removeFromLeft (dotGap);
 
             g.setColour (Theme::textSecondary);
             g.drawText (label,
-                        line.removeFromLeft (32),
+                        line.removeFromLeft (labelWidth),
                         juce::Justification::centredLeft,
                         false);
+
+            line.removeFromLeft (labelGap);
 
             g.setColour (Theme::textPrimary);
             g.drawText (valueText,
