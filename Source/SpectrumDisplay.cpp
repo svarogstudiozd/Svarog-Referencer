@@ -231,9 +231,7 @@ SpectrumDisplay::SpectrumDisplay()
     resolutionButton.setColour (juce::TextButton::textColourOnId,   juce::Colours::white);
     resolutionButton.getProperties().set ("fontSize", 11.0f);
     resolutionButton.getProperties().set ("cornerRadius", 4.0f);
-    resolutionButton.setTooltip ("Low-frequency detail. low / mid / max change "
-                                 "how much of the low end is drawn; the analysis "
-                                 "speed stays the same. max = most detail.");
+    resolutionButton.setTooltip ("Analyzer resolution quality - low / mid / max change.");
 
     resolutionButton.onClick = [this]
     {
@@ -304,17 +302,17 @@ int SpectrumDisplay::detailFactorFor (GraphResolution r) noexcept
 {
     switch (r)
     {
-        case GraphResolution::low:  return 8;   // 2048-transform detail (1024 pts)
-        case GraphResolution::mid:  return 4;   // 4096-transform detail (2048 pts)
-        case GraphResolution::max:  return 2;   // 8192-transform detail (4096 pts)
+        case GraphResolution::low:  return 3;   // fold 3 -> 682 displayed pts
+        case GraphResolution::mid:  return 2;   // fold 2 -> 1024 displayed pts
+        case GraphResolution::max:  return 1;   // fold 1 -> 2048 displayed pts
     }
 
-    return 4;
+    return 2;
 }
 
 void SpectrumDisplay::applyResolution()
 {
-    // The analysis window is pinned to the fixed 16384-point transform so
+    // The analysis window is pinned to the fixed 4096-point transform so
     // every resolution moves at the same speed; only the bin-fold factor
     // changes what is drawn.
     const int order  = SpectrumAnalyzer::analysisOrder;

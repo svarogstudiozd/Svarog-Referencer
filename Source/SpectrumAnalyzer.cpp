@@ -8,6 +8,10 @@ namespace
     // the coarser, wider points fall more gently and the graph is calmer.
     // Attack is intentionally identical in every mode, so the first response
     // to a transient is always immediate.
+    //
+    // On top of that, the display fill's release is also frequency dependent
+    // (see fillReleaseStretchForHz below): low bins keep these base times,
+    // higher bins fall progressively more slowly. Its attack is never scaled.
 
     // Peak-hold ballistics.
     //
@@ -34,6 +38,38 @@ namespace
     constexpr float displayReleaseMs     = 60.0f;
     constexpr float displaySlowReleaseMs = 20.0f;   // during hold (creeps down)
 
+    // Frequency-dependent fill release — the "FabFilter Pro-Q" look.
+    //
+    // The fill's ATTACK is untouched: it still latches instantly to every new
+    // high, at every frequency, so transients register just as fast as before.
+    // Only the RELEASE is stretched, and only above `fillReleaseAnchorHz`:
+    //
+    //   f <= anchor  ->  stretch 1.0x  (exactly the old timing)
+    //   f >  anchor  ->  stretch grows linearly with the octave number
+    //
+    // so a 10 kHz wobble falls far more slowly than a 100 Hz one. The bass
+    // therefore keeps its snap while the top of the graph holds its shape a
+    // moment longer, which is what makes the Pro-Q style analyser read so
+    // calmly. The cap only guards against extreme sample rates; with these
+    // values it is never reached inside the audible band.
+    constexpr float fillReleaseAnchorHz        = 250.0f;
+    constexpr float fillReleaseGrowthPerOctave = 0.7f;   // +70 % per octave
+    constexpr float fillReleaseMaxStretch      = 8.0f;   // ceiling (x base)
+
+    // Release-time multiplier for one frequency. Below the anchor it is
+    // exactly 1.0 (so the low end moves at the speed it always has); above it
+    // the octave distance from the anchor stretches the release.
+    float fillReleaseStretchForHz (float hz) noexcept
+    {
+        if (! (hz > fillReleaseAnchorHz))
+            return 1.0f;
+
+        const float octaves = std::log2 (hz / fillReleaseAnchorHz);
+
+        return juce::jmin (fillReleaseMaxStretch,
+                           1.0f + fillReleaseGrowthPerOctave * octaves);
+    }
+
     // Delta-view ballistics. The shaded delta region shows where the DAW
     // curve sits above or below the reference, so it should read as one
     // smooth gesture rather than the hold-and-drop of a peak meter. There
@@ -44,12 +80,26 @@ namespace
     constexpr float deltaAttackMs  = 10.0f;
     constexpr float deltaReleaseMs = 500.0f;
 
-    // Temporal smoothing of the (already phase-stable) power spectrum. A
-    // short one-pole average removes the last of the cross-tick noise; both
-    // the fill and the peak line read this same smoothed measurement, so
-    // neither can run ahead of the other. Kept short so transients still
-    // register quickly.
-    constexpr float magTimeAvgMs = 0.0f;
+    // Temporal smoothing of the power spectrum — the single knob that keeps
+    // the low end centred and gliding instead of jumping up and down.
+    //
+    // A one-pole average of the per-bin power across analysis ticks. Both the
+    // fill and the peak line read this same smoothed measurement, so the two
+    // move together and neither can run ahead of the other.
+    //
+    // Why it is needed: the transform runs on a SINGLE ~85 ms frame (no
+    // overlap averaging — see computeSpectrum), so each bin's raw power is a
+    // one-shot periodogram with high frame-to-frame variance. The fill is a
+    // max-hold (instant attack), so it latches onto every upward noise spike
+    // and then sags back — that is the rapid pumping this fixes. Averaging the
+    // power first pulls the estimate toward the true running level, so the
+    // fill sits centred on it and moves smoothly. ~40 ms is short enough that
+    // ~75 ms double-kick hits still pump through (unlike the old ~600 ms
+    // overlapping-frame smear), yet long enough to remove the per-tick jitter.
+    //
+    // Tuning: raise for a calmer, more centred low end; lower to keep more of
+    // the fast double-kick snap.
+    constexpr float magTimeAvgMs = 40.0f;
 
     // Per-detail release multiplier. The analysis window is identical for
     // every mode (see analysisOrder), so "smoothness" is purely a visual
@@ -58,16 +108,18 @@ namespace
     // smoother than max and low smoother still, without changing the speed
     // at which the graph reacts.
     //
-    //   2 = max -> 1.0x  (the most detail in this set, base release)
-    //   4 = mid -> 1.6x  (noticeably calmer)
-    //   8 = low -> 2.6x  (coarsest, silkiest)
+    //   1 = max -> 1.0x  (every raw bin, base release)
+    //   2 = mid -> 1.6x  (noticeably calmer)
+    //   3 = low -> 2.1x  (calmest; the current "low" fold)
+    //   4       -> 2.6x  (kept for completeness, one step calmer still)
     float releaseScaleForDetail (int detailFactor) noexcept
     {
         switch (detailFactor)
         {
-            case 8:  return 2.6f;
-            case 4:  return 1.6f;
-            case 2:  return 1.0f;
+            case 4:  return 2.6f;
+            case 3:  return 2.1f;
+            case 2:  return 1.6f;
+            case 1:  return 1.0f;
             default: return 1.0f;
         }
     }
@@ -91,6 +143,11 @@ void SpectrumAnalyzer::prepare (double newSampleRate)
     // binHz depends on the sample rate; fftSize is already valid from the
     // constructor / last setFftOrder().
     binHz = sampleRate / (double) fftSize;
+
+    // New sample rate -> new bin frequencies -> stale fill-release table.
+    // Flagged here (audio thread) but rebuilt on the UI thread inside
+    // computeSpectrum(), so the table itself is never written down here.
+    fillReleaseTableDirty = true;
 
     reset();
 }
@@ -129,6 +186,12 @@ void SpectrumAnalyzer::setFftOrder (int order)
     peakHoldOutDb.fill (-120.0f);
     peakOutDb.fill (-120.0f);
     powerSmooth.fill (0.0f);
+
+    // binHz changed, so every bin maps to a different frequency and the
+    // per-bin fill-release table has to be rebuilt (see
+    // rebuildFillReleaseTable). Done lazily on the next computeSpectrum so
+    // the audio thread never touches the table.
+    fillReleaseTableDirty = true;
 }
 
 void SpectrumAnalyzer::setDetailFactor (int factor)
@@ -140,6 +203,10 @@ void SpectrumAnalyzer::setDetailFactor (int factor)
 
     detailFactor = factor;
 
+    // The per-detail release multiplier applies to the fill's per-bin table
+    // as well, so flag it for a rebuild on the next computeSpectrum.
+    fillReleaseTableDirty = true;
+
     // Rebuild the folded traces immediately so the next repaint (which can
     // happen before the next computeSpectrum tick) is already correct. The
     // underlying transform, window, ring buffer and per-bin history are
@@ -150,6 +217,7 @@ void SpectrumAnalyzer::setDetailFactor (int factor)
 void SpectrumAnalyzer::reset()
 {
     ringBuffer.clear();
+    writeIndex = 0;
     fftWork.fill (0.0f);
     displayDb.fill (-120.0f);
     displayHoldStartMs.fill (0);
@@ -167,6 +235,45 @@ void SpectrumAnalyzer::reset()
 void SpectrumAnalyzer::resetPeaks()
 {
     peakDb.fill (-120.0f);
+}
+
+void SpectrumAnalyzer::rebuildFillReleaseTable()
+{
+    // Precompute the fill's release coefficients, one per real FFT bin.
+    //
+    // Doing the std::exp here instead of in the per-bin loop of
+    // computeSpectrum() means the 60 Hz analysis tick pays a single array
+    // lookup per bin, while the (expensive) transcendental work happens only
+    // when the transform size, sample rate or detail setting actually
+    // changes — a handful of times per session.
+    //
+    // The shape of the curve:
+    //   * low bins keep the base display ballistics exactly (stretch 1.0),
+    //   * the release time is stretched as frequency rises above the anchor,
+    //   * the per-detail multiplier still applies, so low/mid/max continues
+    //     to calm every trace together.
+    const float blockSeconds = Display::blockSeconds;
+    const float releaseScale = releaseScaleForDetail (detailFactor);
+
+    for (int bin = 0; bin < maxNumBins; ++bin)
+    {
+        const float hz      = (float) ((double) bin * binHz);
+        const float stretch = fillReleaseStretchForHz (hz);
+
+        // Post-hold release (the one that actually shapes the fill, because
+        // displayHoldMs is 0 today).
+        fillReleaseCoeff[(size_t) bin] =
+            std::exp (-blockSeconds
+                      / (displayReleaseMs * releaseScale * stretch * 0.001f));
+
+        // In-hold creep, stretched in step so the two phases still blend
+        // without a step if the hold is ever set above zero.
+        fillSlowReleaseCoeff[(size_t) bin] =
+            std::exp (-blockSeconds
+                      / (displaySlowReleaseMs * stretch * 0.001f));
+    }
+
+    fillReleaseTableDirty = false;
 }
 
 void SpectrumAnalyzer::pushSamples (const juce::AudioBuffer<float>& buffer,
@@ -200,24 +307,34 @@ void SpectrumAnalyzer::computeSpectrum()
     if (fft == nullptr || window == nullptr || numBins <= 1)
         return;
 
-    // Build the magnitude spectrum from several Hann-windowed frames at
-    // equal sub-window offsets, then average their power. This is the trick
-    // FabFilter-style analysers use to get a rock-steady reading on a pure
-    // sine: a single Hann window's per-bin magnitude depends on where the
-    // sine's phase happens to land inside the window, so as the window slides
-    // forward the same tone's level breathes up and down. Averaging the power
-    // of several evenly-offset windows cancels that phase dependence, so a
-    // stable tone reads as one flat level. Four windows (quarter-window
-    // offsets) also cancel the residual second-order leakage that two windows
-    // left behind for tones sitting between bins.
+    // Build the magnitude spectrum from the most recent Hann-windowed frame.
     //
-    // The windows are locked at fixed offsets regardless of the DAW's block
-    // size or the 60 Hz repaint timer, so the estimate is also immune to the
-    // frame-to-frame timing jitter that made the old single-window graph
-    // flicker.
+    // An earlier build power-averaged four overlapping frames to make a pure
+    // sine read rock-steady, but that (~600 ms of history) smeared fast
+    // transients: double-kick hits ~75 ms apart at 60 Hz blended into a flat
+    // plateau instead of pumping. This build analyses a single short ~85 ms
+    // frame (see analysisOrder), short enough that a brief hit — a snare
+    // around 200 Hz, say — survives instead of being averaged down under the
+    // kick, and then runs a short temporal average of the power spectrum
+    // (magTimeAvgMs) so the fill tracks the running level instead of snapping
+    // up on every noisy bin. That keeps the low end centred and gliding while
+    // still tracking the ~75 ms double-kick hits closely enough that the fill
+    // pumps on each one.
+    //
+    // The frame is taken from a fixed ring-buffer offset regardless of the
+    // DAW's block size or the 60 Hz repaint timer, so the estimate stays
+    // immune to frame-to-frame timing jitter.
     auto* work = fftWork.data();
     const auto* src = ringBuffer.getReadPointer (0);
-    const int ringSize = ringBuffer.getNumSamples();
+    // The active ring length is the transform size, NOT the buffer capacity.
+    // pushSamples() wraps writeIndex at fftSize, so the most recent fftSize
+    // samples always live in [0, fftSize). (The buffer is over-allocated to
+    // maxFftSize so a larger transform can be switched in without reallocating,
+    // but only the first fftSize slots are ever written.) Reading with
+    // getNumSamples() here would slide the window into the untouched upper
+    // region and splice in stale silence, giving a variable, partial window
+    // instead of the full most-recent fftSize samples.
+    const int ringSize = fftSize;
 
     auto runWindow = [&] (int start)
     {
@@ -235,7 +352,9 @@ void SpectrumAnalyzer::computeSpectrum()
         fft->performFrequencyOnlyForwardTransform (work, true);   // -> magnitude
     };
 
-    constexpr int numOverlaps = 4;
+    // Single short frame (no overlap averaging): keeps the time resolution
+    // sharp enough to resolve individual fast transients — see the note above.
+    constexpr int numOverlaps = 1;
     const int overlapStep = fftSize / numOverlaps;
 
     for (int bin = 0; bin < numBins; ++bin)
@@ -256,8 +375,10 @@ void SpectrumAnalyzer::computeSpectrum()
 
     const float overlapInv = 1.0f / (float) numOverlaps;
 
-    // FFT magnitude calibration (unchanged: each window is calibrated the
-    // same way, and we average numOverlaps of them).
+    // FFT magnitude calibration: dividing by fftSize makes the level
+    // independent of the transform size, so the dB scale stays put when
+    // analysisOrder changes. (Averaging fewer frames only affects transients,
+    // not steady levels, so this is unchanged from before.)
     const float magnitudeScale = 20.0f / (float) fftSize / 4.0f;
 
     // Fast trace ballistics (the translucent fill and the peak line).
@@ -274,10 +395,14 @@ void SpectrumAnalyzer::computeSpectrum()
     const float peakReleaseCoeff     = std::exp (-blockSeconds / (peakReleaseMs * releaseScale * 0.001f));
     const float peakSlowReleaseCoeff = std::exp (-blockSeconds / (peakSlowReleaseMs * 0.001f));
 
-    // Display-fill release phase (shorter hold and quicker release than the
-    // peak line, so the fill always settles first).
-    const float displayReleaseCoeff     = std::exp (-blockSeconds / (displayReleaseMs * releaseScale * 0.001f));
-    const float displaySlowReleaseCoeff = std::exp (-blockSeconds / (displaySlowReleaseMs * 0.001f));
+    // Display-fill release phase. The fill's release is per-bin now: it is
+    // stretched as frequency rises (see fillReleaseStretchForHz), which keeps
+    // the low end's attack AND release exactly as they were while the top of
+    // the graph falls more gently. The coefficient table is rebuilt only when
+    // the transform, sample rate or detail setting changed, so below it is a
+    // plain array lookup in the hot per-bin loop.
+    if (fillReleaseTableDirty)
+        rebuildFillReleaseTable();
 
     // Temporal smoothing of the power spectrum (see magTimeAvgMs). Both the
     // fill and the peak line read this same smoothed level, so the two move
@@ -339,12 +464,15 @@ void SpectrumAnalyzer::computeSpectrum()
         const float mag = std::sqrt (s);
         const float db = juce::Decibels::gainToDecibels (mag * magnitudeScale, -120.0f);
 
-        // Display fill — short max-hold. It latches up, holds briefly, then
-        // releases; because it only ever follows upward steps a steady tone's
-        // small wobble cannot pump it.
+        // Display fill — short max-hold with a frequency-dependent release.
+        // It latches up, holds briefly, then releases; because it only ever
+        // follows upward steps a steady tone's small wobble cannot pump it.
+        // The release coefficient comes from the per-bin table, so the bass
+        // falls at the old speed while the treble lingers.
         updateHeld (displayDb[(size_t) bin], displayHoldStartMs[(size_t) bin],
                     db, displayHoldMs,
-                    displaySlowReleaseCoeff, displayReleaseCoeff);
+                    fillSlowReleaseCoeff[(size_t) bin],
+                    fillReleaseCoeff[(size_t) bin]);
 
         // Delta view (quick attack, plain exponential release — no hold).
         {
@@ -386,13 +514,13 @@ void SpectrumAnalyzer::computeSpectrum()
 void SpectrumAnalyzer::foldTraces()
 {
     // Average `detailFactor` adjacent real bins into one displayed value.
-    // This is the only thing the low/mid/max button changes: max folds
-    // pairs (4096 points), mid folds quads (2048), low folds octuples
-    // (1024). The analysis window is untouched, so all three move at the
-    // same speed — only the drawn detail differs. Averaging (rather than
-    // peaking) keeps the coarse modes calm; the corners a wide fold would
-    // leave between points are rounded off in screen space by the spline
-    // in SpectrumDisplay::drawCurve().
+    // This is the only thing the low/mid/max button changes: max shows
+    // every bin (2048 points, fold 1), mid folds pairs (1024), low folds
+    // triples (682). The analysis window is untouched, so all three move at
+    // the same speed — only the drawn detail differs. Averaging (rather
+    // than peaking) keeps the coarse modes calm; the corners a fold
+    // would leave between points are rounded off in screen space by the
+    // spline in SpectrumDisplay::drawCurve().
     const int displayed = numBins / detailFactor;
 
     for (int d = 0; d < displayed; ++d)

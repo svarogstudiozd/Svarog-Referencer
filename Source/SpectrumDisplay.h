@@ -157,9 +157,9 @@ private:
     // (see SpectrumAnalyzer::analysisOrder), so all three modes move at the
     // same speed; each step only changes how many points are drawn:
     //
-    //   low -> 2048-transform detail (coarsest, smoothest)
-    //   mid -> 4096-transform detail  [default]
-    //   max -> 8192-transform detail  (most detailed available)
+    //   low -> fold 3 (682 points, smoothest)
+    //   mid -> fold 2 (1024 points)  [default]
+    //   max -> fold 1 (2048 points, every raw bin)
     enum class GraphResolution { low, mid, max };
 
     juce::TextButton resolutionButton;
