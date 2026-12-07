@@ -470,8 +470,16 @@ void ReferenceMaxAudioProcessorEditor::changeListenerCallback (juce::ChangeBroad
 
 void ReferenceMaxAudioProcessorEditor::updateModeButtons()
 {
-    const auto ref = processorRef.isListeningToReference();
-    modeButton.setActiveIndex (ref ? 1 : 0);
+    const bool ref = processorRef.isListeningToReference();
+    const int modeIndex = ref ? 1 : 0;
+
+    modeButton.setActiveIndex (modeIndex);
+
+    // Push the mode down to the meters so their bars follow the mode being
+    // auditioned (red for Reference, neutral grey for DAW). The spectrum
+    // graph keeps its own fixed colours and draw order.
+    vuMeter.setListenMode (modeIndex);
+    lufsMeter.setListenMode (modeIndex);
 
     repaint();
 }

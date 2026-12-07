@@ -273,18 +273,25 @@ void LufsMeterComponent::paint (juce::Graphics& g)
         const bool isSilent = displayedLufs <= -39.5f;
     const float norm = normFromLufs (displayedLufs, minLufs, maxLufs);
 
+    // Bar colours follow the listen mode: red while auditioning the
+    // reference, light grey in DAW mode. Matches the spectrum traces.
+    const bool refMode = listenModeIndex >= 1;
+    const auto barColour       = refMode ? Theme::refTrace : Theme::dawTrace;
+    const auto barBottomColour = barColour.withMultipliedBrightness (0.65f);
+    const auto barTopColour    = barColour.brighter (0.55f);
+
     if (norm > 0.0001f)
     {
         const float fillHeight = bar.getHeight() * norm;
         auto fillArea = bar.withHeight (fillHeight)
                            .withY (bar.getBottom() - fillHeight);
 
-        // Same gradient as the RMS meter: dark at the bottom,
-        // light red the top.
-                 juce::ColourGradient grad (
-                juce::Colour (0xff808080 ),   // light grey at bottom
+        // Same gradient shape as the RMS meter: dark at the bottom,
+        // bright at the top, tinted by the current listen mode.
+        juce::ColourGradient grad (
+                barBottomColour,   // dark end of the bar
                 bar.getX(), fillArea.getBottom(),
-                juce::Colour (0xffe0e0e0),   // white at top
+                barTopColour,      // bright end of the bar
                 bar.getX(), fillArea.getY(),
                 false);
 

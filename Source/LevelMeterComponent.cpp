@@ -230,6 +230,13 @@ void LevelMeterComponent::paint (juce::Graphics& g)
         }
     }
 
+    // Bar colours follow the listen mode: red while auditioning the
+    // reference, light grey in DAW mode. Matches the spectrum traces.
+    const bool refMode = listenModeIndex >= 1;
+    const auto barColour       = refMode ? Theme::refTrace : Theme::dawTrace;
+    const auto barBottomColour = barColour.withMultipliedBrightness (0.65f);
+    const auto barTopColour    = barColour.brighter (0.55f);
+
     for (int ch = 0; ch < numChans; ++ch)
     {
         const juce::Rectangle<float> bar (barArea.getX() + (float) ch * (barWidth + barGap),
@@ -244,9 +251,9 @@ void LevelMeterComponent::paint (juce::Graphics& g)
             const float fillHeight = bar.getHeight() * rmsNorm;
             auto fillArea = bar.withHeight (fillHeight).withY (bar.getBottom() - fillHeight);
 
-            juce::ColourGradient grad (juce::Colour (0xff808080),
+            juce::ColourGradient grad (barBottomColour,
                                        bar.getX(), fillArea.getBottom(),
-                                       juce::Colour (0xffe0e0e0),
+                                       barTopColour,
                                        bar.getX(), fillArea.getY(), false);
             g.setGradientFill (grad);
             g.fillRoundedRectangle (fillArea, 2.0f * s);

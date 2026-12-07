@@ -20,6 +20,17 @@ public:
     void setSource (LufsMeter* newSource) { source = newSource; }
 
     void setScale (float newScale) { scale = newScale; resized(); repaint(); }
+
+    // 0 = DAW, 1 = Reference. Tints the bar after the mode being
+    // auditioned so the meter matches the spectrum trace colours.
+    void setListenMode (int modeIndex)
+    {
+        if (listenModeIndex == modeIndex)
+            return;
+
+        listenModeIndex = modeIndex;
+        repaint();
+    }
     
 private:
     float scale = 1.0f;
@@ -36,6 +47,9 @@ private:
 
     Mode mode = Mode::shortTerm;
     juce::TextButton modeButton;
+
+    // 0 = DAW, 1 = Reference.
+    int listenModeIndex = 0;
 
     // Smoothed displayed value (attack/release ballistics for the bar).
     float displayedLufs = -70.0f;
