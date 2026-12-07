@@ -4,6 +4,7 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <memory>
+#include <vector>
 
 
 // ---- Free-standing class, defined BEFORE SpectrumDisplay ----
@@ -77,12 +78,31 @@ private:
 
     void timerCallback() override;
     void drawGrid (juce::Graphics& g, juce::Rectangle<float> area) const;
-       void drawCurve (juce::Graphics& g,
+
+    // Which analyzer trace a curve is drawn from:
+    //
+    //   display  — the fast fill trace (attack, slow release)
+    //   peakHold — the stroked peak-hold line (hold, then slow release)
+    //   delta    — the delta view's own trace (quick attack, plain release)
+    enum class TraceKind { display, peakHold, delta };
+
+    void drawCurve (juce::Graphics& g,
                     juce::Rectangle<float> area,
                     const SpectrumAnalyzer& analyzer,
                     juce::Colour colour,
-                    bool slow,
+                    TraceKind trace,
                     bool strokeOnly = false) const;
+
+    // Build the smoothed, screen-space path for one trace of `analyzer`.
+    // Shared by the stroked curves and the delta fill so the shaded band
+    // and the outlines are the exact same geometry — the fill's edge and
+    // the trace can never drift apart. Also extends the curve out to both
+    // plot edges, so a coarse (low) fold that puts its first drawn bin a
+    // few hertz in from 20 Hz no longer leaves a notch at the far left.
+    void buildTracePath (juce::Rectangle<float> area,
+                         const SpectrumAnalyzer& analyzer,
+                         TraceKind trace,
+                         juce::Path& out) const;
 
     void drawDeltaFill (juce::Graphics& g,
                         juce::Rectangle<float> area) const;
@@ -132,8 +152,33 @@ private:
     juce::TextButton deltaButton;
     std::unique_ptr<ExpandIconButton> expandButton;
 
+    // Displayed low-frequency detail. Cycles low -> mid -> max when the
+    // small resolution button is clicked. The analysis window is fixed
+    // (see SpectrumAnalyzer::analysisOrder), so all three modes move at the
+    // same speed; each step only changes how many points are drawn:
+    //
+    //   low -> 2048-transform detail (coarsest, smoothest)
+    //   mid -> 4096-transform detail  [default]
+    //   max -> 8192-transform detail  (most detailed available)
+    enum class GraphResolution { low, mid, max };
+
+    juce::TextButton resolutionButton;
+    GraphResolution  resolution = GraphResolution::mid;
+
+    // Map the resolution step to a bin-fold factor and push it onto both
+    // analyzers. Called on a button press and whenever the analyzers are
+    // (re)connected so they match the current button state.
+    static int  detailFactorFor (GraphResolution r) noexcept;
+    void        applyResolution();
+
     bool deltaMode = false;
     bool expanded  = false;
+
+    // Scratch for the plotted points of the curve being drawn. Drawing
+    // collects one point per pixel (plus one per sparse low-end bin) and
+    // then joins them with a smooth spline, so this is reused every frame
+    // instead of allocating inside drawCurve().
+    mutable std::vector<juce::Point<float>> curveScratch;
 
     float scale = 1.0f;
 

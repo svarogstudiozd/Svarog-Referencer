@@ -42,6 +42,98 @@ namespace
         return juce::String (hz / 1000.0f, 2) + " kHz";
     }
 
+    // Append a smooth, non-overshooting cubic through `pts` (x strictly
+    // increasing) to `path`. The tangents use the Fritsch-Carlson
+    // monotone-cubic construction, which matters for a spectrum: every
+    // segment is forced to stay between its two endpoints, so a real peak
+    // is drawn as a peak and is never inflated into a phantom overshoot.
+    //
+    // Doing the smoothing in *screen space* is what makes the low end look
+    // calm without losing information: below a few hundred hertz the log
+    // axis spreads adjacent FFT bins across several pixels, so a straight
+    // polyline shows a visible corner at every bin. The spline rounds
+    // those corners while passing exactly through every plotted value, so
+    // all the bin detail stays visible — unlike averaging bins together,
+    // which flattens real peaks.
+    void appendSmoothCurve (juce::Path& path,
+                            const std::vector<juce::Point<float>>& pts)
+    {
+        const size_t n = pts.size();
+
+        if (n == 0)
+            return;
+
+        path.startNewSubPath (pts.front().x, pts.front().y);
+
+        if (n == 1)
+            return;
+
+        if (n == 2)
+        {
+            path.lineTo (pts[1].x, pts[1].y);
+            return;
+        }
+
+        // Secant slope of each segment.
+        std::vector<float> secant (n - 1, 0.0f);
+
+        for (size_t i = 0; i + 1 < n; ++i)
+        {
+            const float h = pts[i + 1].x - pts[i].x;
+            secant[i] = h > 0.0f ? (pts[i + 1].y - pts[i].y) / h : 0.0f;
+        }
+
+        // Initial tangents: one-sided at the ends, averaged inside.
+        std::vector<float> tangent (n, 0.0f);
+        tangent.front() = secant.front();
+        tangent.back()  = secant.back();
+
+        for (size_t i = 1; i + 1 < n; ++i)
+            tangent[i] = 0.5f * (secant[i - 1] + secant[i]);
+
+        // Clamp the tangents into the monotone region, so no segment can
+        // leave the band between its endpoints.
+        for (size_t i = 0; i + 1 < n; ++i)
+        {
+            const float d = secant[i];
+
+            if (d == 0.0f)
+            {
+                tangent[i]     = 0.0f;
+                tangent[i + 1] = 0.0f;
+                continue;
+            }
+
+            const float a    = tangent[i]     / d;
+            const float b    = tangent[i + 1] / d;
+            const float len2 = a * a + b * b;
+
+            if (len2 > 9.0f)
+            {
+                const float k = 3.0f / std::sqrt (len2);
+                tangent[i]     = k * a * d;
+                tangent[i + 1] = k * b * d;
+            }
+        }
+
+        for (size_t i = 0; i + 1 < n; ++i)
+        {
+            const float h = pts[i + 1].x - pts[i].x;
+
+            if (h <= 0.0f)
+            {
+                path.lineTo (pts[i + 1].x, pts[i + 1].y);
+                continue;
+            }
+
+            const float third = h / 3.0f;
+
+            path.cubicTo (pts[i].x + third,       pts[i].y + tangent[i]         * third,
+                          pts[i + 1].x - third,   pts[i + 1].y - tangent[i + 1] * third,
+                          pts[i + 1].x,           pts[i + 1].y);
+        }
+    }
+
     constexpr int smallButtonWidth  = 25;
     constexpr int smallButtonHeight = 20;
     constexpr int smallButtonRightMargin = 14;
@@ -50,6 +142,12 @@ namespace
     constexpr int legendWidth            = 120;
     constexpr int legendHeight           = 18;
     constexpr int legendGapToButton      = 4;
+
+    // "Q" glyph that labels the quality (low/mid/max detail) button. It sits
+    // immediately to the left of that button, so the button reads as "Q" +
+    // its current value.
+    constexpr int qualityLabelWidth      = 12;
+    constexpr int qualityLabelGap        = 4;
 }
 
 void ExpandIconButton::paintButton (juce::Graphics& g,
@@ -124,6 +222,42 @@ SpectrumDisplay::SpectrumDisplay()
 
     addAndMakeVisible (deltaButton);
 
+    // Low-frequency resolution cycle button: low -> mid -> max.
+    resolutionButton.setButtonText ("mid");
+    resolutionButton.setClickingTogglesState (false);
+    resolutionButton.setColour (juce::TextButton::buttonColourId,   Theme::surfaceHover);
+    resolutionButton.setColour (juce::TextButton::buttonOnColourId, Theme::accentRed);
+    resolutionButton.setColour (juce::TextButton::textColourOffId,  Theme::textPrimary);
+    resolutionButton.setColour (juce::TextButton::textColourOnId,   juce::Colours::white);
+    resolutionButton.getProperties().set ("fontSize", 11.0f);
+    resolutionButton.getProperties().set ("cornerRadius", 4.0f);
+    resolutionButton.setTooltip ("Low-frequency detail. low / mid / max change "
+                                 "how much of the low end is drawn; the analysis "
+                                 "speed stays the same. max = most detail.");
+
+    resolutionButton.onClick = [this]
+    {
+        switch (resolution)
+        {
+            case GraphResolution::low: resolution = GraphResolution::mid; break;
+            case GraphResolution::mid: resolution = GraphResolution::max; break;
+            case GraphResolution::max: resolution = GraphResolution::low; break;
+        }
+
+        resolutionButton.setButtonText (resolution == GraphResolution::low ? "low"
+                                      : resolution == GraphResolution::mid ? "mid"
+                                                                           : "max");
+
+        // Re-fold the analysis so the button changes the drawn detail
+        // (the underlying transform stays the same size for a constant
+        // response speed).
+        applyResolution();
+
+        repaint();
+    };
+
+    addAndMakeVisible (resolutionButton);
+
 expandButton = std::make_unique<ExpandIconButton>();
 expandButton->setTooltip ("Expand the spectrum to fill the plugin window.");
 
@@ -160,6 +294,43 @@ void SpectrumDisplay::setAnalyzers (SpectrumAnalyzer* dawAnalyzer,
 {
     daw = dawAnalyzer;
     ref = refAnalyzer;
+
+    // Make the analyzers' transform size match the current button state
+    // (e.g. on editor (re)creation or after loading a session).
+    applyResolution();
+}
+
+int SpectrumDisplay::detailFactorFor (GraphResolution r) noexcept
+{
+    switch (r)
+    {
+        case GraphResolution::low:  return 8;   // 2048-transform detail (1024 pts)
+        case GraphResolution::mid:  return 4;   // 4096-transform detail (2048 pts)
+        case GraphResolution::max:  return 2;   // 8192-transform detail (4096 pts)
+    }
+
+    return 4;
+}
+
+void SpectrumDisplay::applyResolution()
+{
+    // The analysis window is pinned to the fixed 16384-point transform so
+    // every resolution moves at the same speed; only the bin-fold factor
+    // changes what is drawn.
+    const int order  = SpectrumAnalyzer::analysisOrder;
+    const int factor = detailFactorFor (resolution);
+
+    if (daw != nullptr)
+    {
+        daw->setFftOrder (order);
+        daw->setDetailFactor (factor);
+    }
+
+    if (ref != nullptr)
+    {
+        ref->setFftOrder (order);
+        ref->setDetailFactor (factor);
+    }
 }
 
 void SpectrumDisplay::setApvts (juce::AudioProcessorValueTreeState* apvts)
@@ -239,10 +410,17 @@ juce::Rectangle<int> SpectrumDisplay::getLegendBounds() const
     const int legendH     = juce::roundToInt ((float) legendHeight          * scale);
     const int topMargin   = juce::roundToInt ((float) smallButtonTopMargin  * scale);
 
+    // The toolbar is Q · quality · delta · expand (three buttons plus the "Q"
+    // label to the left of the quality button). Reserve all of that width so
+    // the legend sits clear of the leftmost control.
+    const int qWidth      = juce::roundToInt ((float) qualityLabelWidth     * scale);
+    const int qGap        = juce::roundToInt ((float) qualityLabelGap       * scale);
+
     const int legendRight = bounds.getRight()
                           - rightMargin
                           - buttonW - buttonGap
-                          - buttonW
+                          - buttonW - buttonGap
+                          - buttonW - qGap - qWidth
                           - gapToButton;
 
     return { legendRight - legendW,
@@ -459,9 +637,10 @@ void SpectrumDisplay::mouseMove (const juce::MouseEvent& e)
         const bool insideLegend = getLegendBounds().contains (e.getPosition());
         const bool insideDelta  = deltaButton.getBounds().contains (e.getPosition());
         const bool insideExpand = expandButton->getBounds().contains (e.getPosition());
+        const bool insideResolution = resolutionButton.getBounds().contains (e.getPosition());
 
         const bool newHover = insidePlot && ! insideLegend
-                            && ! insideDelta && ! insideExpand;
+                            && ! insideDelta && ! insideExpand && ! insideResolution;
 
         const bool entering = newHover && ! hoverInPlot;
 
@@ -631,30 +810,23 @@ void SpectrumDisplay::paint (juce::Graphics& g)
 
         if (deltaMode)
         {
+            // Draws the shaded band between the two delta curves and their
+            // bright outlines from one shared geometry, so the fill and the
+            // stroked lines can never mismatch.
             drawDeltaFill (g, plot);
-
-            // Bright outlines of both curves on top of the fill. Uses
-            // the fast (fill) trace so the strokes coincide with the
-            // fill boundaries. Drawn as anti-aliased paths via the
-            // existing drawCurve.
-           if (ref != nullptr)
-    drawCurve (g, plot, *ref, Theme::refTrace, false, true);
-
-if (daw != nullptr)
-    drawCurve (g, plot, *daw, Theme::dawTrace, false, true);
         }
-            else
+        else
         {
             if (ref != nullptr && refVisible)
             {
-                drawCurve (g, plot, *ref, Theme::refTrace, true);
-                drawCurve (g, plot, *ref, Theme::refTrace, false);
+                drawCurve (g, plot, *ref, Theme::refTrace, TraceKind::peakHold);
+                drawCurve (g, plot, *ref, Theme::refTrace, TraceKind::display);
             }
 
             if (daw != nullptr && dawVisible)
             {
-                drawCurve (g, plot, *daw, Theme::dawTrace, true);
-                drawCurve (g, plot, *daw, Theme::dawTrace, false);
+                drawCurve (g, plot, *daw, Theme::dawTrace, TraceKind::peakHold);
+                drawCurve (g, plot, *daw, Theme::dawTrace, TraceKind::display);
             }
         }
 
@@ -682,6 +854,25 @@ if (daw != nullptr)
     }
 
     drawLegend (g, bounds);
+
+    // "Q" glyph immediately to the left of the quality (low/mid/max) button,
+    // so the control reads as "Q mid/low/max". Positioned from the button's
+    // laid-out bounds so it stays aligned at any scale or layout.
+    {
+        const auto btn = resolutionButton.getBounds().toFloat();
+        const float qW   = (float) qualityLabelWidth * scale;
+        const float qGap = (float) qualityLabelGap   * scale;
+
+        const juce::Rectangle<float> qArea (btn.getX() - qGap - qW,
+                                            btn.getY(),
+                                            qW,
+                                            btn.getHeight());
+
+        g.setColour (Theme::textPrimary);
+        g.setFont (juce::Font (juce::FontOptions (ReferenceMaxLookAndFeel::getInterBold())
+                                   .withHeight (12.5f * scale)));
+        g.drawText ("Q:", qArea, juce::Justification::centredRight, false);
+    }
 
     if (hoverInPlot && dragging == DragTarget::none)
         drawHoverTooltip (g);
@@ -714,20 +905,33 @@ void SpectrumDisplay::drawGrid (juce::Graphics& g, juce::Rectangle<float> area) 
     g.drawRect (area, 1.0f);
 }
 
-void SpectrumDisplay::drawCurve (juce::Graphics& g,
-                                 juce::Rectangle<float> area,
-                                 const SpectrumAnalyzer& analyzer,
-                                 juce::Colour colour,
-                                 bool slow,
-                                 bool strokeOnly) const
+void SpectrumDisplay::buildTracePath (juce::Rectangle<float> area,
+                                      const SpectrumAnalyzer& analyzer,
+                                      TraceKind trace,
+                                      juce::Path& out) const
 {
+    out.clear();
+
     const int numBins = analyzer.getNumBins();
     const double sr = analyzer.getSampleRate();
     if (numBins <= 1 || sr <= 0.0 || area.getWidth() <= 0.0f)
         return;
 
-    const double binHz = sr / (double) SpectrumAnalyzer::fftSize;
+    const double binHz = analyzer.getBinHz();
     const float binHzF  = (float) binHz;
+
+    // Read the requested trace for one displayed bin.
+    auto readBin = [&] (int bin) -> float
+    {
+        switch (trace)
+        {
+            case TraceKind::peakHold: return analyzer.getPeakHoldDb (bin);
+            case TraceKind::delta:    return analyzer.getDeltaDb (bin);
+
+            case TraceKind::display:
+            default:                  return analyzer.getDisplayDb (bin);
+        }
+    };
 
     // Convert a bin index to an x position on the plot.
     auto binToX = [&] (int bin) -> float
@@ -735,6 +939,18 @@ void SpectrumDisplay::drawCurve (juce::Graphics& g,
         const float freq = (float) bin * binHzF;
         const float t = freqToX (freq);
         return area.getX() + t * area.getWidth();
+    };
+
+    // Inverse of the above: the bin index whose x position is at or before
+    // x. The frequency axis is logarithmic and the FFT is dense, so one
+    // pixel can cover thousands of bins; inverting the mapping once per
+    // aggregated pixel keeps that walk free of a log10 per bin.
+    auto binForX = [&] (float x) -> int
+    {
+        const float t = juce::jlimit (0.0f, 1.0f,
+                                      (x - area.getX()) / area.getWidth());
+        const float freq = xToFreq (t);
+        return (int) std::floor (freq / binHzF);
     };
 
     // Determine the visible bin range from the plot's edges.
@@ -747,8 +963,12 @@ void SpectrumDisplay::drawCurve (juce::Graphics& g,
     if (binLast <= binFirst)
         return;
 
-    juce::Path path;
-    bool started = false;
+    // Collect the plotted points; they are joined with a smooth spline
+    // below, so a sparse low end (few points, many pixels) no longer shows
+    // a corner at every FFT bin.
+    auto& points = curveScratch;
+    points.clear();
+    points.reserve ((size_t) juce::jmax (1, (int) area.getWidth()) * 2);
 
     int bin = binFirst;
 
@@ -761,25 +981,20 @@ void SpectrumDisplay::drawCurve (juce::Graphics& g,
         // sparse region — plot one point per bin.
         const float xNext = (bin + 1 <= binLast) ? binToX (bin + 1) : x0 + 1.0f;
 
-               if (xNext - x0 >= 1.0f)
+        if (xNext - x0 >= 1.0f)
         {
-            const float v = slow ? analyzer.getPeakHoldDb (bin)
-                                 : analyzer.getDisplayDb (bin);
-
-            const float freq = (float) bin * binHzF;
-            const float octavesFrom1k = std::log2 (juce::jmax (1.0f, freq) / 1000.0f);
+            // Sparse region (the low end): bins are at least 1 px apart, so
+            // plot one point per real FFT bin. The transform size — chosen
+            // by the low/mid/max button — sets how many bins land here, so
+            // no extra resampling is needed to control detail.
+            const float v = readBin (bin);
+            const float freqForTilt = (float) bin * binHzF;
+            const float octavesFrom1k =
+                std::log2 (juce::jmax (1.0f, freqForTilt) / 1000.0f);
             const float tilted = v + tiltSlopeDbPerOctave * octavesFrom1k;
             const float y = area.getY() + dbToY (tilted) * area.getHeight();
 
-            if (! started)
-            {
-                path.startNewSubPath (x0, y);
-                started = true;
-            }
-            else
-            {
-                path.lineTo (x0, y);
-            }
+            points.emplace_back (x0, y);
 
             ++bin;
         }
@@ -787,14 +1002,14 @@ void SpectrumDisplay::drawCurve (juce::Graphics& g,
         {
             // Dense region: aggregate bins until we've moved ~1 pixel.
             const float targetX = x0 + 1.0f;
+            const int   binLimit = juce::jmin (binLast, binForX (targetX));
 
             float maxV = floorSnapDb;
             int count = 0;
 
-                     while (bin <= binLast && binToX (bin) < targetX)
+            while (bin <= binLimit)
             {
-                const float v = slow ? analyzer.getPeakHoldDb (bin)
-                                     : analyzer.getDisplayDb (bin);
+                const float v = readBin (bin);
                 if (v > maxV)
                     maxV = v;
                 ++bin;
@@ -817,22 +1032,42 @@ void SpectrumDisplay::drawCurve (juce::Graphics& g,
             const float tilted = maxV + tiltSlopeDbPerOctave * octavesFrom1k;
             const float y = area.getY() + dbToY (tilted) * area.getHeight();
 
-            if (! started)
-            {
-                path.startNewSubPath (plotX, y);
-                started = true;
-            }
-            else
-            {
-                path.lineTo (plotX, y);
-            }
+            points.emplace_back (plotX, y);
         }
     }
 
-    if (! started)
+    if (points.empty())
         return;
 
-    const bool shouldStroke = strokeOnly || slow;
+    // Extend the curve out to both plot edges. In coarse detail the lowest
+    // drawn bin can sit a few hertz to the right of the 20 Hz edge (which
+    // showed as a notch at the far left in "low"), and the final aggregated
+    // column can stop just short of the right edge. Holding the end values
+    // flat to the edges closes those gaps for both the fill and the line.
+    if (points.front().x > area.getX())
+        points.insert (points.begin(),
+                       juce::Point<float> (area.getX(), points.front().y));
+
+    if (points.back().x < area.getRight())
+        points.emplace_back (area.getRight(), points.back().y);
+
+    appendSmoothCurve (out, points);
+}
+
+void SpectrumDisplay::drawCurve (juce::Graphics& g,
+                                 juce::Rectangle<float> area,
+                                 const SpectrumAnalyzer& analyzer,
+                                 juce::Colour colour,
+                                 TraceKind trace,
+                                 bool strokeOnly) const
+{
+    juce::Path path;
+    buildTracePath (area, analyzer, trace, path);
+
+    if (path.isEmpty())
+        return;
+
+    const bool shouldStroke = strokeOnly || trace != TraceKind::display;
 
     if (shouldStroke)
     {
@@ -841,7 +1076,7 @@ void SpectrumDisplay::drawCurve (juce::Graphics& g,
                                                   juce::PathStrokeType::curved,
                                                   juce::PathStrokeType::rounded));
     }
-       else
+    else
     {
         juce::Path filled = path;
         filled.lineTo (area.getRight(), area.getBottom());
@@ -874,200 +1109,103 @@ void SpectrumDisplay::drawDeltaFill (juce::Graphics& g,
     if (daw == nullptr || ref == nullptr)
         return;
 
-    const int numBins = daw->getNumBins();
-    const double sr = daw->getSampleRate();
-    if (numBins <= 1 || sr <= 0.0 || area.getWidth() <= 0.0f)
+    if (area.getWidth() <= 0.0f)
         return;
 
-    const double binHz = sr / (double) SpectrumAnalyzer::fftSize;
-    const float binHzF  = (float) binHz;
+    // Build the exact same smooth delta curves the stroked outlines use, so
+    // the shaded band and the lines share one geometry and can never drift
+    // apart. (Previously the fill was a hand-built per-column polyline while
+    // the outlines were a spline, which left a visible fill/trace mismatch.)
+    juce::Path refCurve, dawCurve;
+    buildTracePath (area, *ref, TraceKind::delta, refCurve);
+    buildTracePath (area, *daw, TraceKind::delta, dawCurve);
 
-    const float freqLeft  = xToFreq (0.0f);
-    const float freqRight = xToFreq (1.0f);
-
-    int binFirst = juce::jmax (1, (int) std::floor (freqLeft  / binHzF) - 1);
-    int binLast  = juce::jmin (numBins - 1, (int) std::ceil (freqRight / binHzF) + 1);
-
-    if (binLast <= binFirst)
+    if (refCurve.isEmpty() && dawCurve.isEmpty())
         return;
 
-    auto readInterpolated = [&] (const SpectrumAnalyzer& analyzer, float binCoord)
+    // Turn an open curve into a filled area by closing it down to the bottom
+    // ("under" the curve) or up to the top ("above" it). The shared closing
+    // edge is the plot boundary, so the fill stays inside the frame.
+    auto areaUnder = [&] (const juce::Path& curve)
     {
-        const int lo = juce::jlimit (0, numBins - 2, (int) std::floor (binCoord));
-        const int hi = lo + 1;
-        const float frac = juce::jlimit (0.0f, 1.0f, binCoord - (float) lo);
+        juce::Path p (curve);
+        p.lineTo (area.getRight(), area.getBottom());
+        p.lineTo (area.getX(),     area.getBottom());
+        p.closeSubPath();
+        return p;
+    };
 
-        const float vLo = analyzer.getDisplayDb (lo);
-        const float vHi = analyzer.getDisplayDb (hi);
-
-        return vLo + frac * (vHi - vLo);
+    auto areaAbove = [&] (const juce::Path& curve)
+    {
+        juce::Path p (curve);
+        p.lineTo (area.getRight(), area.getY());
+        p.lineTo (area.getX(),     area.getY());
+        p.closeSubPath();
+        return p;
     };
 
     const auto refFillColour = Theme::refTrace.withMultipliedAlpha (0.40f);
     const auto dawFillColour = Theme::dawTrace.withMultipliedAlpha (0.40f);
 
-    const int pixelColumns = juce::jmax (1, (int) area.getWidth());
-
-    // Build one path per colour: a closed polygon covering the region
-    // where that colour's curve is on top of the other. We build it
-    // column by column, with the top edge traced left-to-right and the
-    // bottom edge traced right-to-left, so each contiguous run of
-    // columns for one colour becomes one closed sub-path.
-    juce::Path refPath;
-    juce::Path dawPath;
-
-    // Track the current run for each colour. These store the top and
-    // bottom Y of the delta region at each column of the run.
-    std::vector<float> refTops, refBottoms;
-    std::vector<float> dawTops, dawBottoms;
-
-    auto flushRun = [&] (juce::Path& target,
-                         std::vector<float>& tops,
-                         std::vector<float>& bottoms,
-                         int startCol)
+    // Shade the band that is under `below`'s curve AND above the other
+    // curve — i.e. exactly the area between the two curves for the side
+    // that is on top. Two clip intersections keep the band's edges identical
+    // to the stroked spline; where the curves overlap it collapses to empty.
+    auto shadeBand = [&] (const juce::Path& below,
+                          const juce::Path& above,
+                          juce::Colour colour)
     {
-        if (tops.empty())
-            return;
-
-        const float x0 = area.getX() + (float) startCol;
-
-        target.startNewSubPath (x0, tops.front());
-
-        for (size_t i = 1; i < tops.size(); ++i)
-            target.lineTo (x0 + (float) i, tops[i]);
-
-        for (size_t i = bottoms.size(); i > 0; --i)
-            target.lineTo (x0 + (float) (i - 1), bottoms[i - 1]);
-
-        target.closeSubPath();
-
-        tops.clear();
-        bottoms.clear();
+        juce::Graphics::ScopedSaveState save (g);
+        g.reduceClipRegion (area.toNearestInt());
+        g.reduceClipRegion (below);
+        g.reduceClipRegion (above);
+        g.setColour (colour);
+        g.fillRect (area.getX(), area.getY(), area.getWidth(), area.getHeight());
     };
 
-    int refRunStart = 0;
-    int dawRunStart = 0;
-
-    for (int col = 0; col < pixelColumns; ++col)
+    if (! refCurve.isEmpty() && ! dawCurve.isEmpty())
     {
-        const float t0 = (float) col / (float) pixelColumns;
-        const float t1 = (float) (col + 1) / (float) pixelColumns;
-
-        const float f0 = xToFreq (t0);
-        const float f1 = xToFreq (t1);
-
-        // Helper: flush both runs and clear state.
-        auto flushBoth = [&] (int currentCol)
-        {
-            flushRun (refPath, refTops, refBottoms, refRunStart);
-            flushRun (dawPath, dawTops, dawBottoms, dawRunStart);
-            juce::ignoreUnused (currentCol);
-        };
-
-        if (f1 < minFreq)
-        {
-            flushBoth (col);
-            continue;
-        }
-
-        const float freqMid = std::sqrt (juce::jmax (minFreq, f0)
-                                       * juce::jmax (minFreq, f1));
-        const float binCoord = freqMid / binHzF;
-
-        float dawDb, refDb;
-
-        if (f1 - f0 < binHzF)
-        {
-            dawDb = readInterpolated (*daw, binCoord);
-            refDb = readInterpolated (*ref, binCoord);
-        }
-        else
-        {
-            int b0 = (int) std::floor (f0 / binHzF);
-            int b1 = (int) std::ceil  (f1 / binHzF);
-
-            b0 = juce::jlimit (1, numBins - 1, b0);
-            b1 = juce::jlimit (1, numBins - 1, b1);
-
-            if (b1 < b0) b1 = b0;
-
-            float dawMax = floorSnapDb;
-            float refMax = floorSnapDb;
-
-            for (int b = b0; b <= b1; ++b)
-            {
-                const float d = daw->getDisplayDb (b);
-                const float r = ref->getDisplayDb (b);
-                if (d > dawMax) dawMax = d;
-                if (r > refMax) refMax = r;
-            }
-
-            dawDb = dawMax;
-            refDb = refMax;
-        }
-
-        if (dawDb <= floorSnapDb && refDb <= floorSnapDb)
-        {
-            flushBoth (col);
-            continue;
-        }
-
-        const float octavesFrom1k = std::log2 (juce::jmax (1.0f, freqMid) / 1000.0f);
-        const float tilt = tiltSlopeDbPerOctave * octavesFrom1k;
-
-        const float dawY = area.getY() + dbToY (dawDb + tilt) * area.getHeight();
-        const float refY = area.getY() + dbToY (refDb + tilt) * area.getHeight();
-
-        if (std::abs (dawY - refY) < 1.0f)
-        {
-            flushBoth (col);
-            continue;
-        }
-
-        const bool refAbove = refY < dawY;
-        const float top    = refAbove ? refY : dawY;
-        const float bottom = refAbove ? dawY : refY;
-
-        if (refAbove)
-        {
-            // Close the daw run if it was open.
-            if (! dawTops.empty())
-                flushRun (dawPath, dawTops, dawBottoms, dawRunStart);
-
-            if (refTops.empty())
-                refRunStart = col;
-
-            refTops.push_back (top);
-            refBottoms.push_back (bottom);
-        }
-        else
-        {
-            if (! refTops.empty())
-                flushRun (refPath, refTops, refBottoms, refRunStart);
-
-            if (dawTops.empty())
-                dawRunStart = col;
-
-            dawTops.push_back (top);
-            dawBottoms.push_back (bottom);
-        }
+        // Reference on top: under the reference, above the DAW.
+        shadeBand (areaUnder (refCurve), areaAbove (dawCurve), refFillColour);
+        // DAW on top: under the DAW, above the reference.
+        shadeBand (areaUnder (dawCurve), areaAbove (refCurve), dawFillColour);
     }
-
-    // Close any runs still open at the right edge.
-    flushRun (refPath, refTops, refBottoms, refRunStart);
-    flushRun (dawPath, dawTops, dawBottoms, dawRunStart);
-
-    // Draw each path once, with a solid colour. No gradient, no seams.
-    if (! refPath.isEmpty())
+    else if (! dawCurve.isEmpty())
     {
-        g.setColour (refFillColour);
-        g.fillPath (refPath);
-    }
-
-    if (! dawPath.isEmpty())
-    {
+        juce::Graphics::ScopedSaveState save (g);
+        g.reduceClipRegion (area.toNearestInt());
+        g.reduceClipRegion (areaUnder (dawCurve));
         g.setColour (dawFillColour);
-        g.fillPath (dawPath);
+        g.fillRect (area.getX(), area.getY(), area.getWidth(), area.getHeight());
+    }
+    else
+    {
+        juce::Graphics::ScopedSaveState save (g);
+        g.reduceClipRegion (area.toNearestInt());
+        g.reduceClipRegion (areaUnder (refCurve));
+        g.setColour (refFillColour);
+        g.fillRect (area.getX(), area.getY(), area.getWidth(), area.getHeight());
+    }
+
+    // (The delta band is shaded from the shared smooth-curve paths above —
+    //  no separate per-column polygon walk is needed any more.)
+
+    // Bright outlines of both curves, drawn on the exact same paths the fill
+    // was clipped to, so the shaded edges and the stroked lines line up.
+    if (! refCurve.isEmpty())
+    {
+        g.setColour (Theme::refTrace.withMultipliedAlpha (0.8f));
+        g.strokePath (refCurve, juce::PathStrokeType (2.0f,
+                          juce::PathStrokeType::curved,
+                          juce::PathStrokeType::rounded));
+    }
+
+    if (! dawCurve.isEmpty())
+    {
+        g.setColour (Theme::dawTrace.withMultipliedAlpha (0.8f));
+        g.strokePath (dawCurve, juce::PathStrokeType (2.0f,
+                          juce::PathStrokeType::curved,
+                          juce::PathStrokeType::rounded));
     }
 }
 
@@ -1253,7 +1391,7 @@ void SpectrumDisplay::drawHoverTooltip (juce::Graphics& g) const
                               && juce::Time::getMillisecondCounter() - hoverDwellStartMs
                                      >= hoverDwellMs);
 
-    const double binHz = sr / (double) SpectrumAnalyzer::fftSize;
+    const double binHz = daw->getBinHz();
     const int numBins = daw->getNumBins();
     int bin = juce::roundToInt (freq / (float) binHz);
     bin = juce::jlimit (1, numBins - 1, bin);
@@ -1412,15 +1550,21 @@ void SpectrumDisplay::resized()
 
     const int rightEdge = bounds.getRight() - rightMargin;
 
-expandButton->setBounds (rightEdge - buttonW,
-                         bounds.getY() + topMargin,
-                         buttonW,
-                         buttonH);
+    // Toolbar, right-anchored, left→right on screen:  Q · quality · delta · expand
+    expandButton->setBounds (rightEdge - buttonW,
+                             bounds.getY() + topMargin,
+                             buttonW,
+                             buttonH);
 
     deltaButton.setBounds (rightEdge - buttonW * 2 - buttonGap,
                            bounds.getY() + topMargin,
                            buttonW,
                            buttonH);
+
+    resolutionButton.setBounds (rightEdge - buttonW * 3 - buttonGap * 2,
+                                bounds.getY() + topMargin,
+                                buttonW,
+                                buttonH);
 }
 
 void SpectrumDisplay::setScale (float newScale)
