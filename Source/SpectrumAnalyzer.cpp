@@ -35,7 +35,7 @@ namespace
     // the fill stops pumping, which a plain attack/release follower could not
     // do without going sluggish.
     constexpr float displayHoldMs        = 0.0f;
-    constexpr float displayReleaseMs     = 60.0f;
+    constexpr float displayReleaseMs     = 120.0f;
     constexpr float displaySlowReleaseMs = 20.0f;   // during hold (creeps down)
 
     // Frequency-dependent fill release — the "FabFilter Pro-Q" look.
@@ -78,7 +78,7 @@ namespace
     // phase). The release is scaled by the detail setting like everything
     // else, so mid/low settle even more gently.
     constexpr float deltaAttackMs  = 10.0f;
-    constexpr float deltaReleaseMs = 500.0f;
+    constexpr float deltaReleaseMs = 300.0f;
 
     // Temporal smoothing of the power spectrum — the single knob that keeps
     // the low end centred and gliding instead of jumping up and down.
