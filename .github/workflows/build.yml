@@ -7,13 +7,20 @@ on:
     branches: [ main ]
   workflow_dispatch:  # allows manual trigger from GitHub website
 
+# Cancel superseded push builds. Back-to-back pushes otherwise queue one
+# macOS job per commit, and the extra jobs can sit in the hosted-runner
+# queue until GitHub cancels them after 15 minutes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
+
 jobs:
   build-windows:
     runs-on: windows-latest
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Configure CMake
         run: cmake -B build -A x64 -DCMAKE_BUILD_TYPE=Release
@@ -22,7 +29,7 @@ jobs:
         run: cmake --build build --config Release
 
       - name: Upload Windows VST3
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: SvarogReferencerPlus-Windows-VST3
           path: build/SvarogReferencerPlus_artefacts/Release/VST3/Svarog Referencer +.vst3
@@ -33,7 +40,7 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Configure CMake
         run: cmake -B build -G Xcode -DCMAKE_BUILD_TYPE=Release
@@ -66,7 +73,7 @@ jobs:
           ls -la "Svarog Referencer +.pkg"
 
       - name: Upload macOS Installer
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: SvarogReferencerPlus-macOS-Installer
           path: Svarog Referencer +.pkg
