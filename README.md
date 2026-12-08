@@ -23,7 +23,7 @@ Tested with: Logic Pro, Cubase and Luna on macOS, Reaper on Windows
 
 - Match: measures the DAW's loudness and adjusts the reference's gain to match it.
 
-- Spectrum analyser with a DAW trace and a Reference trace drawn on top of each other, including a delta mode for directly visualising the difference between them.
+- Spectrum analyser with a DAW trace and a Reference trace drawn on top of each other, including a delta mode for directly visualising the difference between them and analyser quality selection.
 
 - Mono fold and L/R swap.
 
@@ -45,6 +45,7 @@ Delta button added to show only the differences between DAW and Reference.
 Added abillity to turn off the DAW or Reference (or both) graphs.
 Added a tooltip following the cursor showing the frequency hovered. 
 Holding the mouse on the same position reveals peak values of DAW and Reference for the hovered frequency.
+Change analyser spectrum detail with the "Q:" button beside the graph — clicking it cycles the detail through low, mid and max quality.
 
 - New Project Tracking section — a session timer at the bottom of the plugin with Start / Stop / Waiting / Continue states and configurable auto-pause. Useful for tracking how much time you actually spend on a mix.
 
