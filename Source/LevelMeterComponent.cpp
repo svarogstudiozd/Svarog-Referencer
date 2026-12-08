@@ -265,8 +265,11 @@ void LevelMeterComponent::paint (juce::Graphics& g)
         const float peakNorm = normFromDb (peakHoldDb[ch], minDb, maxDb);
         if (peakNorm > 0.001f)
         {
+            // The peak line turns red once the signal goes over 0 dBFS,
+            // so clipping is visible at a glance on the bar itself.
+            const bool clipping = peakHoldDb[ch] > 0.0f;
             const float y = barArea.getY() + (1.0f - peakNorm) * barArea.getHeight();
-            g.setColour (Theme::greyLight);
+            g.setColour (clipping ? Theme::accentRedBright : Theme::greyLight);
             g.fillRect (bar.getX(), y - 0.5f * s, bar.getWidth(), 1.5f * s);
         }
     }
@@ -274,10 +277,18 @@ void LevelMeterComponent::paint (juce::Graphics& g)
     // Top numeric value
     {
         const bool isSilent = heldPeakDb <= minDb + 0.5f;
-        g.setColour (isSilent ? Theme::textFaint : Theme::greyLight);
+        const bool clipping = heldPeakDb > 0.0f;
+
+        g.setColour (isSilent ? Theme::textFaint
+                              : (clipping ? Theme::textAccent : Theme::greyLight));
         g.setFont (juce::Font (juce::FontOptions (ReferenceMaxLookAndFeel::getInterBold()).withHeight (13.0f * s)));
 
-        const juce::String txt = isSilent ? juce::String ("--") : juce::String (heldPeakDb, 1);
+        juce::String txt = isSilent ? juce::String ("--") : juce::String (heldPeakDb, 1);
+
+        // A leading "+" and red text flag readouts that go over 0 dBFS.
+        if (clipping && ! txt.startsWithChar ('+') && ! txt.startsWithChar ('-'))
+            txt = "+" + txt;
+
         g.drawFittedText (txt, valueStrip.toNearestInt(), juce::Justification::centred, 1);
     }
 
