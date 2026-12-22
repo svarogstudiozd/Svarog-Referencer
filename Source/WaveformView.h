@@ -41,62 +41,86 @@ public:
 private:
     enum class LoopEdge { none, start, end };
 
+    // What the mouse is currently doing.
+    enum class DragMode
+    {
+        none,
+        seeking,          // plain click-drag on the waveform
+        creatingRegion,   // shift+drag to add a new region
+        resizingEdge      // dragging the start/end of an existing region
+    };
+
     void timerCallback() override;
     void drawRuler (juce::Graphics& g, juce::Rectangle<float> bounds, float rulerHeight);
 
-    // Waveform area (outer view bounds minus the ruler), in component
-    // coordinates. Extracted so paint() and edgeAtPosition() agree.
     juce::Rectangle<float> getWaveformBounds() const;
+
+    // Hit-testing against the loop regions (in component coordinates).
+    // The × hit-box of each region is checked first, then the region
+    // body itself.
+    struct RegionHit
+    {
+        int  regionIndex = -1;     // index into slot.loopRegions, or -1
+        bool onCloseBox  = false;  // true if the hit was on the × box
+        bool onStartEdge = false;  // true if the hit was on the start edge
+        bool onEndEdge   = false;  // true if the hit was on the end edge
+    };
+
+    RegionHit hitTestRegions (juce::Point<float> pos) const;
+
+    // Rectangle (in component coordinates) occupied by the × hit-box of
+    // a given region. Returned empty if the region is too narrow to fit
+    // one sensibly.
+    juce::Rectangle<float> getCloseBoxBounds (int regionIndex) const;
 
     void seekToMouse (const juce::MouseEvent& event);
 
-    void beginLoopSelection (const juce::MouseEvent& event);
-    void updateLoopSelection (const juce::MouseEvent& event);
-    void finishLoopSelection();
+    // Creating a new region by shift-dragging.
+    void beginCreatingRegion (const juce::MouseEvent& event);
+    void updateCreatingRegion (const juce::MouseEvent& event);
+    void finishCreatingRegion();
 
-    // Loop-edge dragging (adjusting an existing loop range).
-    LoopEdge edgeAtPosition (float x) const;
-    void startDraggingEdge (LoopEdge edge);
-    void moveLoopEdge (LoopEdge edge, float normalizedX);
-    void finishDraggingEdge();
+    // Resizing an existing region's edge.
+    void startResizingEdge (int regionIndex, bool isStartEdge);
+    void moveResizingEdge (const juce::MouseEvent& event);
+    void finishResizingEdge();
 
-    // Re-evaluate the cursor based on the current mouse position. Called
-    // from mouseMove and also explicitly after events that change the
-    // loop geometry, because JUCE does not fire mouseMove when the
-    // mouse is stationary (e.g. on release without movement).
     void refreshCursor();
-
-    // Notify the owner of the current in-progress loop range.
     void fireLoopRangePreview();
-
     float xToNormalized (float x) const;
 
     ReferenceSlot& slot;
 
-    // Creating a new loop from scratch (shift-drag on empty area).
-    bool selectingLoop = false;
+    // Mouse state machine.
+    DragMode dragMode = DragMode::none;
 
-    // Adjusting an existing loop edge.
-    LoopEdge draggingEdge = LoopEdge::none;
-    LoopEdge hoveredEdge  = LoopEdge::none;
+    // Creating-a-region state.
+    bool  creatingRegion = false;
+    float createStart = 0.0f;
+    float createEnd   = 0.0f;
 
-    // Shared in-progress loop range used by both selectingLoop and
-    // draggingEdge. Committed to the slot on mouse-up.
-    float loopSelectionStart = 0.0f;
-    float loopSelectionEnd = 0.0f;
+    // Resizing-an-edge state.
+    int   resizingRegionIndex = -1;
+    bool  resizingStartEdge   = false;
+    float resizeStart         = 0.0f;
+    float resizeEnd           = 0.0f;
 
-    // How close (in pixels) the pointer must be to a loop edge for it
+    // Hover state, for the resize cursor.
+    LoopEdge hoveredEdge = LoopEdge::none;
+    int      hoveredRegionIndex = -1;
+
+    // How close (in pixels) the pointer must be to a region edge for it
     // to be treated as a grab.
     static constexpr float edgeGrabRadiusPx = 6.0f;
 
-    // Minimum loop width (as a fraction of the file) enforced when a
-    // loop is created from scratch. Generous, to avoid accidental
-    // tiny loops.
+    // Size (in logical pixels, multiplied by `scale`) of the × hit-box.
+    static constexpr float closeBoxSizePx = 14.0f;
+
+    // Minimum region width, as a fraction of the file, when creating a
+    // new region by shift-drag.
     static constexpr float minLoopWidthNorm = 0.01f;
 
-    // Minimum loop width enforced while dragging an existing edge.
-    // Much smaller than the creation minimum, so the user can fine-tune
-    // a loop down to a fraction of a second.
+    // Minimum width when resizing an existing region's edge.
     static constexpr float minEdgeDragWidthNorm = 0.001f;
 
     float scale = 1.0f;

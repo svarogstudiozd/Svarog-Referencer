@@ -47,6 +47,8 @@ public:
         return tf;
     }
 
+
+
     //==========================================================================
     // Font overrides — every Label and TextButton in the plugin uses Inter.
     //==========================================================================
@@ -187,14 +189,25 @@ else
         drop.drawForPath (g, shadowPath);
     }
 
-        /** Draws a panel-sized shadow at the given bounds. Called by
+    /** Draws a panel-sized shadow at the given bounds. Called by
         container components in their paint() to place shadows under
         their child panels, since a panel cannot draw outside its own
         bounds.
     */
+    void drawPanelShadow (juce::Graphics& g,
+                          juce::Rectangle<float> bounds) const
+    {
+        juce::Path shadowPath;
+        shadowPath.addRoundedRectangle (bounds.translated (0.0f,
+                                                           (float) Shadow::panelOffsetY),
+                                        Radius::panel);
 
-        /** Draws a shadow for a slot tile. Same as drawControlShadow but
-        uses the tile-specific alpha and offset. */
+        juce::DropShadow drop (juce::Colours::black.withAlpha (Shadow::panelAlpha),
+                               Shadow::panelBlur,
+                               { 0, 0 });
+        drop.drawForPath (g, shadowPath);
+    }
+
 
     /** Draws only the red glow around a control (no regular shadow).
         Used by the mode toggle to glow just its active half.
@@ -226,19 +239,7 @@ else
         drop.drawForPath (g, shadowPath);
     }
 
-    void drawPanelShadow (juce::Graphics& g,
-                          juce::Rectangle<float> bounds) const
-    {
-        juce::Path shadowPath;
-        shadowPath.addRoundedRectangle (bounds.translated (0.0f,
-                                                           (float) Shadow::panelOffsetY),
-                                        Radius::panel);
-
-        juce::DropShadow drop (juce::Colours::black.withAlpha (Shadow::panelAlpha),
-                               Shadow::panelBlur,
-                               { 0, 0 });
-        drop.drawForPath (g, shadowPath);
-    }
+    
 
     void drawButtonText (juce::Graphics& g,
                      juce::TextButton& button,
@@ -309,7 +310,7 @@ else
         Used for: filter bar, detail view, session strip, spectrum frame,
         slot tiles.
     */
-    void drawPanel (juce::Graphics& g,
+        void drawPanel (juce::Graphics& g,
                     juce::Rectangle<float> bounds,
                     juce::Colour fill) const
     {
@@ -366,6 +367,8 @@ else
         g.setColour (juce::Colours::black.withAlpha (0.85f));
         g.drawRoundedRectangle (bounds.reduced (0.5f), Radius::panel, 1.0f);
     }
+
+
      void drawWell (juce::Graphics& g,
                    juce::Rectangle<float> bounds,
                    juce::Colour fill) const
@@ -1006,4 +1009,5 @@ void drawRecessedControl (juce::Graphics& g,
         slider.getProperties().set ("wellH", bounds.getHeight());
         slider.getProperties().set ("fillRightX", fillRight);
     }
+
 };

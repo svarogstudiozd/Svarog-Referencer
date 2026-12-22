@@ -118,6 +118,7 @@ private:
     std::atomic<float>* filterHighXover = nullptr;
 
     std::atomic<float>* monoParam   = nullptr;
+    std::atomic<float>* sidesParam = nullptr;   // bool as 0/1
     std::atomic<float>* swapLRParam = nullptr;
     std::atomic<float>* autoPauseMinutesParam = nullptr; 
 
@@ -136,6 +137,7 @@ private:
     SessionTimer sessionTimer;   // <-- ADDED
 
     juce::AudioBuffer<float> refAnalysisBuffer;
+    juce::AudioBuffer<float> analyserScratch;   // for feeding the analyser in Sides mode
 
     // One block of input delay. Placed *before* the filters so the
     // filters never see a transport jump as a step input. Reported to
@@ -177,6 +179,9 @@ private:
     std::atomic<double> lastKnownDawSeconds { -1.0 };
 
     static void applyMono (juce::AudioBuffer<float>& buffer, int n) noexcept;
+    // Mid/Side solo: encode L/R -> M/S, optionally zero one channel,
+    // then decode M/S -> L/R. mode: 0=off, 1=solo Mid, 2=solo Side.
+    static void applySides (juce::AudioBuffer<float>& buffer, int n) noexcept;
     static void applySwapLR (juce::AudioBuffer<float>& buffer, int n) noexcept;
 
     void resetSlotOrderToIdentity() noexcept;

@@ -1,6 +1,17 @@
 #pragma once
 #include <atomic>
 #include <juce_audio_utils/juce_audio_utils.h>
+#include <vector>
+
+// A single loop region along the reference file, stored as normalized
+// (0..1) start/end. Multiple regions can exist per slot; the "active"
+// one is the one playback loops and the one the detail view's status
+// text reflects.
+struct LoopRegion
+{
+    float startNorm = 0.0f;
+    float endNorm   = 1.0f;
+};
 
 class ReferenceSlot : public juce::ChangeBroadcaster
 {
@@ -42,6 +53,28 @@ public:
     void setLoopRangeNormalized (float start, float end);
     float getLoopStartNormalized() const;
     float getLoopEndNormalized() const;
+
+    // --- Multi-region loop API -------------------------------------------
+
+// Append a new region and make it active. Returns the index of the new
+// region, or -1 if the range was rejected (too small).
+int addLoopRegion (float startNorm, float endNorm);
+
+// Remove the region at `index`. If it was the active region, the nearest
+// remaining one becomes active (or -1 if none left). Returns true if a
+// region was actually removed.
+bool removeLoopRegion (int index);
+
+// Select the region at `index` as the active one (-1 = none).
+void selectLoopRegion (int index);
+
+int getNumLoopRegions() const;
+const LoopRegion& getLoopRegion (int index) const;
+int getActiveLoopIndex() const noexcept;
+
+// Active region's start/end, or (0, 1) if there is no active region.
+float getActiveLoopStartNorm() const;
+float getActiveLoopEndNorm() const;
 
     void setFollowMode (bool shouldFollow);
     bool isFollowMode() const noexcept { return followMode.load(); }
@@ -113,9 +146,19 @@ private:
     std::atomic<bool>        pendingPauseFade { false };
     std::atomic<float>       pauseFadeLevel { 1.0f };
 
-    std::atomic<bool> loopEnabled { false };
-    std::atomic<float> loopStartNormalized { 0.0f };
-    std::atomic<float> loopEndNormalized { 1.0f };
+std::atomic<bool> loopEnabled { false };
+
+// The loop regions. Written from the message thread (waveform drags,
+// deletions, region selection), read from the audio thread in
+// getNextAudioBlock. The callbackLock already guards the audio path,
+// and all writes go through the setter methods below, so the vector
+// stays consistent for the reader.
+std::vector<LoopRegion> loopRegions;
+
+// Index into loopRegions of the currently-active region (-1 = none).
+// Written from the message thread; read from the audio thread inside
+// callbackLock.
+std::atomic<int> activeLoopIndex { -1 };
 
     std::atomic<bool> followMode { false };
     std::atomic<double> followTargetSeconds { -1.0 };

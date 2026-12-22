@@ -6,8 +6,9 @@ FilterBar::FilterBar (juce::AudioProcessorValueTreeState& apvts)
     : apvtsRef (apvts),
       lowXoverBox  (apvts, "filter_low_xover",  "Low/Mid",  "Hz", 250.0),
       highXoverBox (apvts, "filter_high_xover", "Mid/High", "Hz", 4000.0),
-      monoAttachment (apvts, "mono",    monoButton),
-      swapAttachment (apvts, "swap_lr", swapButton)
+      monoAttachment  (apvts, "mono",    monoButton),
+      sidesAttachment (apvts, "sides",   sidesButton),
+      swapAttachment  (apvts, "swap_lr", swapButton)
 {
     // Clamp the two crossovers so they cannot cross. The minimum ratio
     // is the same factor the processor enforces: 4x (two octaves)
@@ -46,15 +47,37 @@ addAndMakeVisible (titleLabel);
         addAndMakeVisible (b);
     };
 
-    setupUtilityButton (monoButton);
-    setupUtilityButton (swapButton);
+// Mono — same shape as the other utility buttons, but we intercept
+// the click so it can clear Sides in the same gesture.
+monoButton.setClickingTogglesState (true);
+monoButton.onClick = [this] { onMonoClicked(); };
+monoButton.getProperties().set ("fontSize", 13.0f);
+addAndMakeVisible (monoButton);
+
+// Swap L/R — unchanged.
+setupUtilityButton (swapButton);
+
+// Sides is a plain on/off toggle like Mono. Clicking is intercepted so
+// that turning Sides on also turns Mono off (and vice-versa) in one
+// user gesture: both attachments would normally flip independently,
+// which would briefly leave both engaged. The parameter listener
+// enforces the same rule at the processor level for automation, so the
+// two cannot end up on together regardless of who changed them.
+sidesButton.setClickingTogglesState (true);
+sidesButton.onClick = [this] { onSidesClicked(); };
+sidesButton.getProperties().set ("fontSize", 13.0f);
+addAndMakeVisible (sidesButton);
 
     apvtsRef.addParameterListener ("filter_solo", this);
     apvtsRef.addParameterListener ("filter_low_xover", this);
     apvtsRef.addParameterListener ("filter_high_xover", this);
+    apvtsRef.addParameterListener ("sides", this);
 
     if (auto* p = apvtsRef.getParameter ("filter_solo"))
         currentSolo = juce::roundToInt (p->convertFrom0to1 (p->getValue()));
+
+    if (auto* p = apvtsRef.getParameter ("mid_side_solo"))
+    currentMidSide = juce::roundToInt (p->convertFrom0to1 (p->getValue()));
 
     updateButtonStates();
 }
@@ -64,6 +87,7 @@ FilterBar::~FilterBar()
     apvtsRef.removeParameterListener ("filter_solo", this);
     apvtsRef.removeParameterListener ("filter_low_xover", this);
     apvtsRef.removeParameterListener ("filter_high_xover", this);
+    apvtsRef.removeParameterListener ("sides", this);
 }
 
 void FilterBar::paint (juce::Graphics& g)
@@ -106,7 +130,9 @@ void FilterBar::paint (juce::Graphics& g)
         shadow (midButton);
         shadow (highButton);
         shadow (monoButton);
+        shadow (sidesButton);
         shadow (swapButton);
+       
     }
 
 
@@ -157,10 +183,12 @@ void FilterBar::resized()
     const int utilWidth = juce::roundToInt (78.0f * currentScale);
     const int utilGap   = juce::roundToInt (6.0f * currentScale);
 
-    auto rightArea = bounds.removeFromRight (utilWidth * 2 + utilGap);
-    swapButton.setBounds (rightArea.removeFromRight (utilWidth));
+    auto rightArea = bounds.removeFromRight (utilWidth * 3 + utilGap * 2);
+    swapButton  .setBounds (rightArea.removeFromRight (utilWidth));
     rightArea.removeFromRight (utilGap);
-    monoButton.setBounds (rightArea.removeFromRight (utilWidth));
+    sidesButton .setBounds (rightArea.removeFromRight (utilWidth));
+    rightArea.removeFromRight (utilGap);
+    monoButton  .setBounds (rightArea.removeFromRight (utilWidth));
 }
 
 void FilterBar::parameterChanged (const juce::String& parameterID, float)
@@ -191,6 +219,9 @@ void FilterBar::parameterChanged (const juce::String& parameterID, float)
                 safe->updateCrossoverClamps();
             });
     }
+// Nothing to do in FilterBar for mono/sides parameter changes:
+// the ButtonAttachments already keep the button toggle states in sync
+// with the parameters, and the processor enforces mutual exclusion.
 }
 
 void FilterBar::updateCrossoverClamps()
@@ -227,4 +258,44 @@ void FilterBar::toggleSoloChoice (int choice)
         p->endChangeGesture();
     }
     repaint(); 
+}
+
+void FilterBar::onMonoClicked()
+{
+    // monoButton's toggle state is the NEW intended state (the click
+    // has already flipped it before onClick fires, because
+    // setClickingTogglesState is true). If Mono just went on, force
+    // Sides off. The sidesButton's own attachment will follow the
+    // parameter change.
+    if (monoButton.getToggleState())
+    {
+        if (auto* p = apvtsRef.getParameter ("sides"))
+        {
+            if (p->getValue() >= 0.5f)
+            {
+                p->beginChangeGesture();
+                p->setValueNotifyingHost (0.0f);
+                p->endChangeGesture();
+            }
+        }
+    }
+    repaint();
+}
+
+void FilterBar::onSidesClicked()
+{
+    // Same idea, mirrored: if Sides just went on, force Mono off.
+    if (sidesButton.getToggleState())
+    {
+        if (auto* p = apvtsRef.getParameter ("mono"))
+        {
+            if (p->getValue() >= 0.5f)
+            {
+                p->beginChangeGesture();
+                p->setValueNotifyingHost (0.0f);
+                p->endChangeGesture();
+            }
+        }
+    }
+    repaint();
 }

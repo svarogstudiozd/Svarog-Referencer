@@ -995,14 +995,14 @@ void ReferenceDetailView::resized()
     playheadTimeLabel.setBounds (lx + juce::roundToInt (2.0f * s), rowY, playheadWidth - juce::roundToInt (4.0f * s), rowH);
     lx += playheadWidth + normalGap;
 
-    loopButton.setBounds (lx, rowY, loopButtonW, rowH);
-    lx += loopButtonW + normalGap;
-
     followButton.setBounds (lx, rowY, followButtonW, rowH);
     lx += followButtonW + normalGap;
 
     offsetButton.setBounds (lx, rowY, offsetButtonW, rowH);
-    lx += offsetButtonW;
+    lx += offsetButtonW + normalGap;
+
+    loopButton.setBounds (lx, rowY, loopButtonW, rowH);
+    lx += loopButtonW;
 
     lx += statusLeftPad;
     statusRect = juce::Rectangle<int> (lx, rowY, statusWidth, rowH);
@@ -1068,8 +1068,8 @@ void ReferenceDetailView::updateTimeDisplay()
         const double loopStart = (double) startNorm * length;
         const double loopEnd   = (double) endNorm   * length;
 
-        statusText = "Loop In: " + TimeFormat::mmSsTenths (loopStart)
-                   + "   Loop Out: " + TimeFormat::mmSsTenths (loopEnd);
+        statusText = "In: " + TimeFormat::mmSsTenths (loopStart)
+                   + "   Out: " + TimeFormat::mmSsTenths (loopEnd);
         statusTextColour = Theme::greyLight;
     }
     else

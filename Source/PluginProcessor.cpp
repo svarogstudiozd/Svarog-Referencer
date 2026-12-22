@@ -37,6 +37,7 @@ ReferenceMaxAudioProcessor::ReferenceMaxAudioProcessor()
 
     monoParam   = apvts.getRawParameterValue ("mono");
     swapLRParam = apvts.getRawParameterValue ("swap_lr");
+    sidesParam = apvts.getRawParameterValue ("sides");
     autoPauseMinutesParam = apvts.getRawParameterValue ("session_auto_pause_minutes");
 
     apvts.addParameterListener ("listen_mode", this);
@@ -47,6 +48,7 @@ ReferenceMaxAudioProcessor::ReferenceMaxAudioProcessor()
     apvts.addParameterListener ("filter_high_xover", this);
     apvts.addParameterListener ("mono", this);
     apvts.addParameterListener ("swap_lr", this);
+    apvts.addParameterListener ("sides", this);
     apvts.addParameterListener ("session_auto_pause_minutes", this);
 
     for (int i = 0; i < maxReferenceSlots; ++i)
@@ -132,6 +134,7 @@ ReferenceMaxAudioProcessor::~ReferenceMaxAudioProcessor()
     apvts.removeParameterListener ("filter_high_xover", this);
     apvts.removeParameterListener ("mono", this);
     apvts.removeParameterListener ("swap_lr", this);
+    apvts.removeParameterListener ("sides", this);
     apvts.removeParameterListener ("session_auto_pause_minutes", this);
 
     for (int i = 0; i < maxReferenceSlots; ++i)
@@ -397,10 +400,15 @@ juce::AudioProcessorValueTreeState::ParameterLayout ReferenceMaxAudioProcessor::
     juce::AudioProcessorValueTreeState::ParameterLayout layout;
 
     layout.add (std::make_unique<juce::AudioParameterChoice> (
-        juce::ParameterID { "listen_mode", 1 },
-        "Listen",
-        juce::StringArray { "DAW", "Reference" },
-        0));
+    juce::ParameterID { "listen_mode", 1 },
+    "Listen",
+    juce::StringArray { "DAW", "Reference" },
+    0));
+
+    layout.add (std::make_unique<juce::AudioParameterBool> (
+    juce::ParameterID { "sides", 1 },
+    "Sides",
+    false));
 
     layout.add (std::make_unique<juce::AudioParameterInt> (
         juce::ParameterID { "solo_slot", 1 },
@@ -493,6 +501,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout ReferenceMaxAudioProcessor::
         "Swap L/R",
         false));
 
+
+
         // Auto-pause threshold for the session timer. Stored in minutes
     // (1..60). Read as a raw atomic; the SessionStrip field edits it via
     // a DraggableValueBox, which is why it lives in the APVTS instead of
@@ -531,13 +541,17 @@ void ReferenceMaxAudioProcessor::prepareToPlay (double sampleRate, int samplesPe
     gainSmoothed.reset (sampleRate, 0.005);
     gainSmoothed.setCurrentAndTargetValue (1.0f);
 
+    const float lowHz  = filterLowXover  ? filterLowXover->load()  : 250.0f;
+    const float highHz = filterHighXover ? filterHighXover->load() : 4000.0f;
+    const int   solo   = filterSolo      ? (int) filterSolo->load() : 0;
+
     dawFilter.prepare (sampleRate, samplesPerBlock, numChannels);
-    dawFilter.setCrossovers (filterLowXover->load(), filterHighXover->load());
-    dawFilter.setSolo ((int) filterSolo->load());
+    dawFilter.setCrossovers (lowHz, highHz);
+    dawFilter.setSolo (solo);
 
     refFilter.prepare (sampleRate, samplesPerBlock, numChannels);
-    refFilter.setCrossovers (filterLowXover->load(), filterHighXover->load());
-    refFilter.setSolo ((int) filterSolo->load());
+    refFilter.setCrossovers (lowHz, highHz);
+    refFilter.setSolo (solo);
 
     dawAnalyzer.prepare (sampleRate);
     refAnalyzer.prepare (sampleRate);
@@ -549,6 +563,11 @@ void ReferenceMaxAudioProcessor::prepareToPlay (double sampleRate, int samplesPe
     refAnalysisBuffer.setSize (numChannels,
                                juce::jmax (1, samplesPerBlock),
                                false, true, true);
+
+    analyserScratch.setSize (numChannels,
+                              juce::jmax (1, samplesPerBlock),
+                                false, true, true);
+
 
     inputDelayBuffer.setSize (numChannels,
                               juce::jmax (1, samplesPerBlock),
@@ -572,14 +591,14 @@ void ReferenceMaxAudioProcessor::prepareToPlay (double sampleRate, int samplesPe
     pendingModeChange    = -1;
     pendingTransportStop = false;
 
-    effectiveIsReferenceMode = (listenMode->load() >= 0.5f);
+        effectiveIsReferenceMode = listenMode ? (listenMode->load() >= 0.5f) : false;
 
     refSlotFade     = 1.0f;
     refSlotFadeStep = slowStep;
 
     lastDawIsPlaying      = true;
     lastDawPositionSeen   = -1.0;
-    lastListenModeIndex   = (int) listenMode->load();
+    lastListenModeIndex   = listenMode ? (int) listenMode->load() : 0;
     lastRefSourcePhysical = -1;
 
     lastSessionBpm        = -1.0;   // <-- ADDED
@@ -629,6 +648,28 @@ void ReferenceMaxAudioProcessor::applyMono (juce::AudioBuffer<float>& buffer, in
         const float m = (L[i] + R[i]) * 0.5f;
         L[i] = m;
         R[i] = m;
+    }
+}
+
+void ReferenceMaxAudioProcessor::applySides (juce::AudioBuffer<float>& buffer,
+                                             int n) noexcept
+{
+    if (buffer.getNumChannels() < 2 || n <= 0)
+        return;
+
+    auto* L = buffer.getWritePointer (0);
+    auto* R = buffer.getWritePointer (1);
+
+    // Encode to M/S, zero M, keep S, decode back to L/R.
+    //   M = 0.5 * (L + R)
+    //   S = 0.5 * (L - R)
+    //   L' = +S
+    //   R' = -S
+    for (int i = 0; i < n; ++i)
+    {
+        const float s = 0.5f * (L[i] - R[i]);
+        L[i] =  s;
+        R[i] = -s;
     }
 }
 
@@ -684,6 +725,7 @@ void ReferenceMaxAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
 
     const bool monoOn = monoParam->load() >= 0.5f;
     const bool swapOn = swapLRParam->load() >= 0.5f;
+    const bool sidesOn = sidesParam->load() >= 0.5f;
 
     const bool isInReferenceMode = effectiveIsReferenceMode;
     const int  visible = getNumVisibleSlots();
@@ -839,13 +881,30 @@ void ReferenceMaxAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
         }
     }
 
-    dawFilter.process (buffer);
+dawFilter.process (buffer);
 
-    if (swapOn) applySwapLR (buffer, n);
-    if (monoOn) applyMono (buffer, n);
+if (swapOn) applySwapLR (buffer, n);
+if (monoOn) applyMono (buffer, n);
+if (sidesOn) applySides (buffer, n);
 
+// Analyser input: in Sides mode the mono-sum the analyser computes
+// would cancel to zero (L = +S, R = −S), so feed it a scratch copy
+// with both channels set to L (= +S). That makes the analyser's sum
+// return the Side signal instead of silence. The output buffer is
+// untouched, so the host and the meters still see the real L/R.
+if (sidesOn)
+{
+    analyserScratch.makeCopyOf (buffer, false);
+    if (analyserScratch.getNumChannels() >= 2)
+        analyserScratch.copyFrom (1, 0, analyserScratch, 0, 0, n);
+    dawAnalyzer.pushSamples (analyserScratch, 0, n);
+}
+else
+{
     dawAnalyzer.pushSamples (buffer, 0, n);
-    dawLufsMeter.pushSamples (buffer, 0, n);
+}
+
+dawLufsMeter.pushSamples (buffer, 0, n);
 
     bool refHasAudio = false;
 
@@ -910,12 +969,23 @@ void ReferenceMaxAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
                 refSlotFade = env;
             }
 
-            refFilter.process (refAnalysisBuffer);
+refFilter.process (refAnalysisBuffer);
 
-            if (swapOn) applySwapLR (refAnalysisBuffer, n);
-            if (monoOn) applyMono (refAnalysisBuffer, n);
+if (swapOn) applySwapLR (refAnalysisBuffer, n);
+if (monoOn) applyMono (refAnalysisBuffer, n);
+if (sidesOn) applySides (refAnalysisBuffer, n);
 
-            refAnalyzer.pushSamples (refAnalysisBuffer, 0, n);
+if (sidesOn)
+{
+    analyserScratch.makeCopyOf (refAnalysisBuffer, false);
+    if (analyserScratch.getNumChannels() >= 2)
+        analyserScratch.copyFrom (1, 0, analyserScratch, 0, 0, n);
+    refAnalyzer.pushSamples (analyserScratch, 0, n);
+}
+else
+{
+    refAnalyzer.pushSamples (refAnalysisBuffer, 0, n);
+}
         }
     }
 
@@ -967,14 +1037,27 @@ void ReferenceMaxAudioProcessor::getStateInformation (juce::MemoryBlock& destDat
         state.setProperty ("file_" + juce::String (i), slot.getFile().getFullPathName(), nullptr);
         state.setProperty ("pos_" + juce::String (i), slot.getNormalizedPosition(), nullptr);
         state.setProperty ("loopEnabled_" + juce::String (i), slot.isLoopEnabled(), nullptr);
-        state.setProperty ("loopStart_" + juce::String (i), slot.getLoopStartNormalized(), nullptr);
-        state.setProperty ("loopEnd_" + juce::String (i), slot.getLoopEndNormalized(), nullptr);
-    }
+
+        const int numRegions = slot.getNumLoopRegions();
+        const int activeIdx  = slot.getActiveLoopIndex();
+
+        state.setProperty ("loopCount_" + juce::String (i), numRegions, nullptr);
+        state.setProperty ("activeLoop_" + juce::String (i), activeIdx, nullptr);
+
+        for (int r = 0; r < numRegions; ++r)
+        {
+            const auto& region = slot.getLoopRegion (r);
+            const auto prefix = "loop_" + juce::String (i) + "_" + juce::String (r);
+
+            state.setProperty (prefix + "_start", region.startNorm, nullptr);
+            state.setProperty (prefix + "_end",   region.endNorm,   nullptr);
+        }
 
     sessionTimer.writeToTree (state);
 
     if (auto xml = state.createXml())
         copyXmlToBinary (*xml, destData);
+}
 }
 void ReferenceMaxAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
 {
@@ -1031,14 +1114,52 @@ void ReferenceMaxAudioProcessor::setStateInformation (const void* data, int size
         {
             const auto path = state.getProperty ("file_" + juce::String (i)).toString();
             const auto pos = (float) state.getProperty ("pos_" + juce::String (i), 0.0f);
-            const auto loopEnabled = (bool) state.getProperty ("loopEnabled_" + juce::String (i), false);
-            const auto loopStart = (float) state.getProperty ("loopStart_" + juce::String (i), 0.0f);
-            const auto loopEnd = (float) state.getProperty ("loopEnd_" + juce::String (i), 1.0f);
+const auto loopEnabled = (bool) state.getProperty ("loopEnabled_" + juce::String (i), false);
 
-            auto& slot = *slots[(size_t) i];
+auto& slot = *slots[(size_t) i];
 
-            slot.setLoopRangeNormalized (loopStart, loopEnd);
-            slot.setLoopEnabled (loopEnabled);
+// Restore the multi-region data if present.
+const auto loopCountProp = state.getProperty ("loopCount_" + juce::String (i));
+const int loopCount = loopCountProp.isVoid() ? -1 : (int) loopCountProp;
+
+if (loopCount > 0)
+{
+    // New format: read each region and re-add it.
+    for (int r = 0; r < loopCount; ++r)
+    {
+        const auto prefix = "loop_" + juce::String (i) + "_" + juce::String (r);
+
+        const auto s = (float) state.getProperty (prefix + "_start", 0.0f);
+        const auto e = (float) state.getProperty (prefix + "_end",   1.0f);
+
+        slot.addLoopRegion (s, e);
+    }
+
+    // addLoopRegion makes each new one active, so the last added is
+    // active. Restore the saved active index if it's valid.
+    const int savedActive = (int) state.getProperty ("activeLoop_" + juce::String (i), loopCount - 1);
+
+    if (savedActive >= 0 && savedActive < slot.getNumLoopRegions())
+        slot.selectLoopRegion (savedActive);
+    }
+    else if (loopCount == 0)
+    {
+        // New format, explicitly zero regions (e.g. user deleted them all
+        // and saved). Nothing to restore.
+    }
+    else
+    {
+        // Legacy format (loopCount is void): the session was saved before
+        // multi-region support. Migrate the single loop into one region if
+        // a non-default range was stored.
+        const auto loopStart = (float) state.getProperty ("loopStart_" + juce::String (i), 0.0f);
+        const auto loopEnd   = (float) state.getProperty ("loopEnd_"   + juce::String (i), 1.0f);
+
+        if (loopEnd - loopStart >= 0.001f && ! (loopStart <= 0.0f && loopEnd >= 1.0f))
+            slot.addLoopRegion (loopStart, loopEnd);
+    }
+
+    slot.setLoopEnabled (loopEnabled);
 
             if (path.isNotEmpty())
             {
@@ -1081,12 +1202,44 @@ void ReferenceMaxAudioProcessor::parameterChanged (const juce::String& parameter
         }
         return;
     }
-    if (parameterID == "filter_solo"
-        || parameterID == "filter_low_xover"
-        || parameterID == "filter_high_xover"
-        || parameterID == "mono"
-        || parameterID == "swap_lr")
-        return;
+if (parameterID == "filter_solo"
+    || parameterID == "filter_low_xover"
+    || parameterID == "filter_high_xover"
+    || parameterID == "swap_lr")
+    return;
+
+// Mono and Sides are mutually exclusive. Enforce it here too so host
+// automation / state restore cannot leave both engaged. The FilterBar
+// does the same at click time so the UI updates immediately, but the
+// parameter values are the source of truth and must be kept consistent
+// regardless of who changed them.
+if (parameterID == "mono")
+{
+    if (monoParam->load() >= 0.5f && sidesParam->load() >= 0.5f)
+    {
+        if (auto* p = apvts.getParameter ("sides"))
+        {
+            p->beginChangeGesture();
+            p->setValueNotifyingHost (0.0f);
+            p->endChangeGesture();
+        }
+    }
+    return;
+}
+
+if (parameterID == "sides")
+{
+    if (sidesParam->load() >= 0.5f && monoParam->load() >= 0.5f)
+    {
+        if (auto* p = apvts.getParameter ("mono"))
+        {
+            p->beginChangeGesture();
+            p->setValueNotifyingHost (0.0f);
+            p->endChangeGesture();
+        }
+    }
+    return;
+}
 
     if (parameterID.startsWith ("match_"))
         return;
@@ -1125,16 +1278,18 @@ const ReferenceSlot& ReferenceMaxAudioProcessor::getSlot (int logicalIndex) cons
 
 bool ReferenceMaxAudioProcessor::isListeningToReference() const
 {
-    return listenMode->load() >= 0.5f;
+    return listenMode != nullptr && listenMode->load() >= 0.5f;
 }
 
 int ReferenceMaxAudioProcessor::getSoloSlot() const
 {
+    if (soloSlot == nullptr) return 0;
     return juce::jlimit (0, maxReferenceSlots - 1, juce::roundToInt (soloSlot->load()));
 }
 
 int ReferenceMaxAudioProcessor::getNumVisibleSlots() const
 {
+    if (numVisibleSlots == nullptr) return 0;
     return juce::jlimit (0, maxReferenceSlots,
                          juce::roundToInt (numVisibleSlots->load()));
 }

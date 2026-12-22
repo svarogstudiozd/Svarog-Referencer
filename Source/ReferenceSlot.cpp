@@ -170,8 +170,8 @@ void ReferenceSlot::reset()
         pendingPosition.store (-1.0f);
 
         loopEnabled.store (false);
-        loopStartNormalized.store (0.0f);
-        loopEndNormalized.store (1.0f);
+        activeLoopIndex.store (-1);
+        loopRegions.clear();
 
         shouldBePlaying.store (false);
         pausedByTransport.store (false);
@@ -491,15 +491,26 @@ void ReferenceSlot::getNextAudioBlock (
             return;
         }
 
+        const auto activeIdx = activeLoopIndex.load();
+
+        float regionStartNorm = 0.0f;
+        float regionEndNorm   = 1.0f;
+
+        if (activeIdx >= 0 && activeIdx < (int) loopRegions.size())
+        {
+            regionStartNorm = loopRegions[(size_t) activeIdx].startNorm;
+            regionEndNorm   = loopRegions[(size_t) activeIdx].endNorm;
+        }
+
         const auto loopStart = juce::jlimit (
             0.0,
             length,
-            (double) loopStartNormalized.load() * length);
+            (double) regionStartNorm * length);
 
         const auto loopEnd = juce::jlimit (
             loopStart,
             length,
-            (double) loopEndNormalized.load() * length);
+            (double) regionEndNorm * length);
 
         if (loopEnd <= loopStart + 0.000001)
         {
@@ -624,8 +635,6 @@ void ReferenceSlot::setLoopEnabled (bool shouldLoop)
 {
     loopEnabled.store (shouldLoop);
 
-    // If enabling loop and the transport was stopped at the end, rewind
-    // to the loop start (or the file start) and restart.
     if (shouldLoop)
     {
         const juce::SpinLock::ScopedLockType lock (callbackLock);
@@ -634,15 +643,20 @@ void ReferenceSlot::setLoopEnabled (bool shouldLoop)
 
         if (length > 0.0)
         {
-            const auto loopStart = juce::jlimit (
-                0.0,
-                length,
-                (double) loopStartNormalized.load() * length);
+            const auto idx = activeLoopIndex.load();
 
-            const auto current = transport.getCurrentPosition();
+            if (idx >= 0 && idx < (int) loopRegions.size())
+            {
+                const auto& r = loopRegions[(size_t) idx];
+                const auto loopStart = juce::jlimit (
+                    0.0, length,
+                    (double) r.startNorm * length);
 
-            if (current < loopStart || current >= length - 0.05)
-                transport.setPosition (loopStart);
+                const auto current = transport.getCurrentPosition();
+
+                if (current < loopStart || current >= length - 0.05)
+                    transport.setPosition (loopStart);
+            }
         }
 
         ensureTransportRunning();
@@ -656,8 +670,7 @@ bool ReferenceSlot::isLoopEnabled() const
     return loopEnabled.load();
 }
 
-void ReferenceSlot::setLoopRangeNormalized (float start,
-                                             float end)
+void ReferenceSlot::setLoopRangeNormalized (float start, float end)
 {
     start = juce::jlimit (0.0f, 1.0f, start);
     end   = juce::jlimit (0.0f, 1.0f, end);
@@ -668,13 +681,26 @@ void ReferenceSlot::setLoopRangeNormalized (float start,
     if (end - start < 0.001f)
         return;
 
-    loopStartNormalized.store (start);
-    loopEndNormalized.store (end);
+    {
+        const juce::SpinLock::ScopedLockType lock (callbackLock);
+
+        const int idx = activeLoopIndex.load();
+
+        if (idx >= 0 && idx < (int) loopRegions.size())
+        {
+            loopRegions[(size_t) idx].startNorm = start;
+            loopRegions[(size_t) idx].endNorm   = end;
+        }
+        else
+        {
+            loopRegions.push_back ({ start, end });
+            activeLoopIndex.store ((int) loopRegions.size() - 1);
+        }
+    }
 
     if (loopEnabled.load())
     {
         const juce::SpinLock::ScopedLockType lock (callbackLock);
-
         const auto current = getNormalizedPosition();
 
         if (current < start || current >= end)
@@ -693,12 +719,141 @@ void ReferenceSlot::setLoopRangeNormalized (float start,
 
 float ReferenceSlot::getLoopStartNormalized() const
 {
-    return loopStartNormalized.load();
+    return getActiveLoopStartNorm();
 }
 
 float ReferenceSlot::getLoopEndNormalized() const
 {
-    return loopEndNormalized.load();
+    return getActiveLoopEndNorm();
+}
+
+int ReferenceSlot::addLoopRegion (float startNorm, float endNorm)
+{
+    startNorm = juce::jlimit (0.0f, 1.0f, startNorm);
+    endNorm   = juce::jlimit (0.0f, 1.0f, endNorm);
+
+    if (startNorm > endNorm)
+        std::swap (startNorm, endNorm);
+
+    // Same minimum as the old single-loop path, so a stray click can't
+    // create a degenerate region.
+    if (endNorm - startNorm < 0.001f)
+        return -1;
+
+    int newIndex = -1;
+
+    {
+        const juce::SpinLock::ScopedLockType lock (callbackLock);
+
+        loopRegions.push_back ({ startNorm, endNorm });
+        newIndex = (int) loopRegions.size() - 1;
+        activeLoopIndex.store (newIndex);
+    }
+
+    sendChangeMessage();
+    return newIndex;
+}
+
+bool ReferenceSlot::removeLoopRegion (int index)
+{
+    bool removed = false;
+
+    {
+        const juce::SpinLock::ScopedLockType lock (callbackLock);
+
+        if (index < 0 || index >= (int) loopRegions.size())
+            return false;
+
+        loopRegions.erase (loopRegions.begin() + index);
+        removed = true;
+
+        // Keep the active index pointing at a valid region (or -1).
+        int active = activeLoopIndex.load();
+
+        if (active == index)
+        {
+            // Removed the active region: pick the nearest remaining one.
+            if (loopRegions.empty())
+                active = -1;
+            else
+                active = juce::jmin (index, (int) loopRegions.size() - 1);
+        }
+        else if (active > index)
+        {
+            // A region before the active one was removed: shift the
+            // index down so it keeps pointing at the same region.
+            --active;
+        }
+
+        activeLoopIndex.store (active);
+    }
+
+    if (removed)
+        sendChangeMessage();
+
+    return removed;
+}
+
+void ReferenceSlot::selectLoopRegion (int index)
+{
+    {
+        const juce::SpinLock::ScopedLockType lock (callbackLock);
+
+        if (index < -1 || index >= (int) loopRegions.size())
+            return;
+
+        activeLoopIndex.store (index);
+    }
+
+    sendChangeMessage();
+}
+
+int ReferenceSlot::getNumLoopRegions() const
+{
+    const juce::SpinLock::ScopedLockType lock (callbackLock);
+    return (int) loopRegions.size();
+}
+
+const LoopRegion& ReferenceSlot::getLoopRegion (int index) const
+{
+    // Callers are expected to check the index against
+    // getNumLoopRegions() before calling; if they don't, return a
+    // static default rather than crash.
+    static const LoopRegion empty { 0.0f, 1.0f };
+
+    const juce::SpinLock::ScopedLockType lock (callbackLock);
+
+    if (index < 0 || index >= (int) loopRegions.size())
+        return empty;
+
+    return loopRegions[(size_t) index];
+}
+
+int ReferenceSlot::getActiveLoopIndex() const noexcept
+{
+    return activeLoopIndex.load();
+}
+
+float ReferenceSlot::getActiveLoopStartNorm() const
+{
+    const juce::SpinLock::ScopedLockType lock (callbackLock);
+    const int idx = activeLoopIndex.load();
+
+    if (idx < 0 || idx >= (int) loopRegions.size())
+        return 0.0f;
+
+    return loopRegions[(size_t) idx].startNorm;
+}
+
+float ReferenceSlot::getActiveLoopEndNorm() const
+{
+    const juce::SpinLock::ScopedLockType lock (callbackLock);
+    const int idx = activeLoopIndex.load();
+
+    if (idx < 0 || idx >= (int) loopRegions.size())
+        return 1.0f;
+
+    return loopRegions[(size_t) idx].endNorm;
 }
 
 //==============================================================================

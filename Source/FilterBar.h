@@ -30,16 +30,22 @@ private:
     DraggableValueBox highXoverBox;
 
     juce::TextButton monoButton { "Mono" };
+    juce::TextButton sidesButton { "Sides" };
     juce::TextButton swapButton { "Swap L/R" };
 
     juce::AudioProcessorValueTreeState::ButtonAttachment monoAttachment;
     juce::AudioProcessorValueTreeState::ButtonAttachment swapAttachment;
+    juce::AudioProcessorValueTreeState::ButtonAttachment sidesAttachment;
+
+    int currentMidSide = 0;   // 0=Off, 1=Mid, 2=Side
 
     int currentSolo = 0;
 
     void updateButtonStates();
     void updateCrossoverClamps();
     void toggleSoloChoice (int choice);
+    void onMonoClicked();
+    void onSidesClicked();
 
     float currentScale = 1.0f;
 

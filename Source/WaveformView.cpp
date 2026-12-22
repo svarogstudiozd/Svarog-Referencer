@@ -159,44 +159,128 @@ void WaveformView::paint (juce::Graphics& g)
                           2);
     }
 
-    const bool followActive = slot.isFollowMode();
-    const bool inProgress = selectingLoop || draggingEdge != LoopEdge::none;
+const bool followActive = slot.isFollowMode();
 
-    float regionStart = 0.0f;
-    float regionEnd   = 0.0f;
-    bool  drawRegion  = false;
-
-    if (! followActive)
+if (! followActive && hasWaveform)
+{
+    auto drawOneRegion = [&] (float startNorm, float endNorm,
+                              bool isActive, bool isHoveredOrResizing)
     {
-        if (inProgress)
-        {
-            regionStart = juce::jmin (loopSelectionStart, loopSelectionEnd);
-            regionEnd   = juce::jmax (loopSelectionStart, loopSelectionEnd);
-            drawRegion  = (regionEnd > regionStart);
-        }
-        else if (slot.isLoopEnabled() && hasWaveform)
-        {
-            regionStart = slot.getLoopStartNormalized();
-            regionEnd   = slot.getLoopEndNormalized();
-            drawRegion  = (regionEnd > regionStart);
-        }
-    }
+        if (endNorm <= startNorm)
+            return;
 
-    if (drawRegion)
-    {
-        const auto startX = waveformBounds.getX() + waveformBounds.getWidth() * regionStart;
-        const auto endX   = waveformBounds.getX() + waveformBounds.getWidth() * regionEnd;
+        const auto startX = waveformBounds.getX() + waveformBounds.getWidth() * startNorm;
+        const auto endX   = waveformBounds.getX() + waveformBounds.getWidth() * endNorm;
 
-        g.setColour (Theme::accentRed.withAlpha (0.4f));
+        // Global loop state decides the colour family:
+        //   loop enabled  -> red accent (as before)
+        //   loop disabled -> neutral grey, so the regions stay visible
+        //                    but read as "currently bypassed"
+        const bool loopsOn = slot.isLoopEnabled();
+
+        const juce::Colour fillColour = loopsOn
+            ? Theme::accentRed
+            : Theme::greyLight;
+
+        const juce::Colour edgeColour = loopsOn
+            ? Theme::accentRedBright
+            : Theme::greyLight;
+
+        // Body fill: brighter for the active region so it reads as
+        // "this is the one playback is looping".
+        const float fillAlpha = isActive ? 0.45f : 0.22f;
+        g.setColour (fillColour.withAlpha (fillAlpha));
         g.fillRect (juce::Rectangle<float> (startX,
                                             waveformBounds.getY(),
                                             endX - startX,
                                             waveformBounds.getHeight()));
 
-        g.setColour (Theme::accentRedBright);
-        g.drawLine (startX, waveformBounds.getY(), startX, waveformBounds.getBottom(), 2.0f);
-        g.drawLine (endX,   waveformBounds.getY(), endX,   waveformBounds.getBottom(), 2.0f);
+        // Edges: bright for active, dimmer for inactive. When the
+        // region is hovered / being resized, thicken them so the user
+        // can see what they're about to grab.
+        const float edgeWidth = isHoveredOrResizing ? 3.0f : 2.0f;
+        g.setColour (isActive ? edgeColour
+                              : edgeColour.withAlpha (0.55f));
+        g.drawLine (startX, waveformBounds.getY(), startX, waveformBounds.getBottom(), edgeWidth);
+        g.drawLine (endX,   waveformBounds.getY(), endX,   waveformBounds.getBottom(), edgeWidth);
+    };
+
+    // Existing regions. Draw inactive ones first, then the active one
+    // on top, so an overlapping active region is never hidden behind
+    // an inactive one.
+    const int activeIdx = slot.getActiveLoopIndex();
+    const int numRegions = slot.getNumLoopRegions();
+
+    for (int i = 0; i < numRegions; ++i)
+    {
+        if (i == activeIdx)
+            continue;
+
+        const auto& r = slot.getLoopRegion (i);
+        const bool hovered = (i == hoveredRegionIndex)
+                          || (resizingRegionIndex == i);
+        drawOneRegion (r.startNorm, r.endNorm, false, hovered);
     }
+
+    if (activeIdx >= 0 && activeIdx < numRegions)
+    {
+        const auto& r = slot.getLoopRegion (activeIdx);
+        const bool hovered = (activeIdx == hoveredRegionIndex)
+                          || (resizingRegionIndex == activeIdx);
+        drawOneRegion (r.startNorm, r.endNorm, true, hovered);
+    }
+
+    // In-progress creation preview (shift-drag from scratch).
+    if (creatingRegion)
+    {
+        const float s = juce::jmin (createStart, createEnd);
+        const float e = juce::jmax (createStart, createEnd);
+        drawOneRegion (s, e, true, true);
+    }
+
+    // In-progress resize preview.
+    if (resizingRegionIndex >= 0)
+    {
+        const float s = juce::jmin (resizeStart, resizeEnd);
+        const float e = juce::jmax (resizeStart, resizeEnd);
+        drawOneRegion (s, e, true, true);
+    }
+
+    // × close boxes, drawn last so they sit on top of everything else
+    // in the waveform area. Shown for every region when the pointer is
+    // anywhere over the waveform area AND looping is enabled. When
+    // looping is off, the regions are inert (clicks there just seek),
+    // so the × would be misleading — hide it. Also not shown in Follow
+    // mode, where regions are disabled.
+    const bool pointerInWaveformArea =
+        waveformBounds.contains (getMouseXYRelative().toFloat());
+
+    if (pointerInWaveformArea && slot.isLoopEnabled())
+    {
+        for (int i = 0; i < numRegions; ++i)
+        {
+            const auto box = getCloseBoxBounds (i);
+
+            if (box.isEmpty())
+                continue;
+
+            // Small rounded background so the × reads against the
+            // waveform. Slightly brighter on the active region.
+            const bool active = (i == activeIdx);
+            g.setColour ((active ? Theme::accentRedBright : Theme::panel)
+                             .withAlpha (0.85f));
+            g.fillRoundedRectangle (box, 3.0f);
+
+            g.setColour (active ? juce::Colours::white : Theme::greyLight);
+            const float pad = box.getWidth() * 0.25f;
+            const auto xArea = box.reduced (pad);
+            g.drawLine (xArea.getX(), xArea.getY(),
+                        xArea.getRight(), xArea.getBottom(), 1.6f);
+            g.drawLine (xArea.getRight(), xArea.getY(),
+                        xArea.getX(), xArea.getBottom(), 1.6f);
+        }
+    }
+}
 
     const auto playheadX =
         waveformBounds.getX() +
@@ -456,76 +540,113 @@ float WaveformView::xToNormalized (float x) const
     return juce::jlimit (0.0f, 1.0f, x / width);
 }
 
-WaveformView::LoopEdge WaveformView::edgeAtPosition (float x) const
+
+
+void WaveformView::beginCreatingRegion (const juce::MouseEvent& event)
 {
-    if (! slot.isLoaded() || ! slot.isLoopEnabled() || slot.isFollowMode())
-        return LoopEdge::none;
-
-    const auto bounds = getWaveformBounds();
-
-    const float startX = bounds.getX() + bounds.getWidth() * slot.getLoopStartNormalized();
-    const float endX   = bounds.getX() + bounds.getWidth() * slot.getLoopEndNormalized();
-
-    const float distToStart = std::abs (x - startX);
-    const float distToEnd   = std::abs (x - endX);
-
-    const bool onStart = distToStart <= edgeGrabRadiusPx;
-    const bool onEnd   = distToEnd   <= edgeGrabRadiusPx;
-
-    // Nearest edge wins when both are within reach. This lets the user
-    // still grab either edge of a very narrow loop, instead of being
-    // locked out of it entirely.
-    if (onStart && onEnd)
-        return distToStart <= distToEnd ? LoopEdge::start : LoopEdge::end;
-
-    if (onStart) return LoopEdge::start;
-    if (onEnd)   return LoopEdge::end;
-
-    return LoopEdge::none;
-}
-
-void WaveformView::startDraggingEdge (LoopEdge edge)
-{
-    draggingEdge = edge;
-    loopSelectionStart = slot.getLoopStartNormalized();
-    loopSelectionEnd   = slot.getLoopEndNormalized();
+    dragMode = DragMode::creatingRegion;
+    creatingRegion = true;
+    createStart = xToNormalized (event.position.x);
+    createEnd   = createStart;
 
     fireLoopRangePreview();
+    repaint();
 }
 
-void WaveformView::moveLoopEdge (LoopEdge edge, float normalizedX)
+void WaveformView::updateCreatingRegion (const juce::MouseEvent& event)
 {
-    normalizedX = juce::jlimit (0.0f, 1.0f, normalizedX);
-
-    if (edge == LoopEdge::start)
-    {
-        const float s = juce::jmin (normalizedX, loopSelectionEnd - minEdgeDragWidthNorm);
-        loopSelectionStart = juce::jmax (0.0f, s);
-    }
-    else if (edge == LoopEdge::end)
-    {
-        const float e = juce::jmax (normalizedX, loopSelectionStart + minEdgeDragWidthNorm);
-        loopSelectionEnd = juce::jmin (1.0f, e);
-    }
+    createEnd = xToNormalized (event.position.x);
 
     fireLoopRangePreview();
+    repaint();
 }
 
-void WaveformView::finishDraggingEdge()
+void WaveformView::finishCreatingRegion()
 {
-    draggingEdge = LoopEdge::none;
+    dragMode = DragMode::none;
+    creatingRegion = false;
 
-    const float start = juce::jmin (loopSelectionStart, loopSelectionEnd);
-    const float end   = juce::jmax (loopSelectionStart, loopSelectionEnd);
+    const float s = juce::jmin (createStart, createEnd);
+    const float e = juce::jmax (createStart, createEnd);
 
-    // The clamps in moveLoopEdge guarantee end - start >= minEdgeDragWidthNorm.
-    slot.setLoopRangeNormalized (start, end);
+    if (e - s >= minLoopWidthNorm)
+    {
+        slot.addLoopRegion (s, e);
+        slot.setLoopEnabled (true);
+    }
+    else
+    {
+        // Too small to commit. Clear the owner's preview.
+        if (onLoopRangePreviewChanged != nullptr)
+            onLoopRangePreviewChanged (-1.0f, -1.0f);
+    }
 
-    // Re-evaluate the cursor. Without this, if the mouse is stationary
-    // on release, no mouseMove fires and the cursor can stay stuck in
-    // the resize shape.
     refreshCursor();
+    repaint();
+}
 
+void WaveformView::startResizingEdge (int regionIndex, bool isStartEdge)
+{
+    dragMode = DragMode::resizingEdge;
+    resizingRegionIndex = regionIndex;
+    resizingStartEdge   = isStartEdge;
+
+    const auto& r = slot.getLoopRegion (regionIndex);
+    resizeStart = r.startNorm;
+    resizeEnd   = r.endNorm;
+
+    fireLoopRangePreview();
+}
+
+void WaveformView::moveResizingEdge (const juce::MouseEvent& event)
+{
+    if (resizingRegionIndex < 0)
+        return;
+
+    const float x = xToNormalized (event.position.x);
+
+    if (resizingStartEdge)
+    {
+        resizeStart = juce::jlimit (0.0f, 1.0f,
+                                    juce::jmin (x, resizeEnd - minEdgeDragWidthNorm));
+    }
+    else
+    {
+        resizeEnd = juce::jlimit (0.0f, 1.0f,
+                                  juce::jmax (x, resizeStart + minEdgeDragWidthNorm));
+    }
+
+    fireLoopRangePreview();
+    repaint();
+}
+
+void WaveformView::finishResizingEdge()
+{
+    dragMode = DragMode::none;
+
+    if (resizingRegionIndex >= 0)
+    {
+        // Remove the region and re-add it with the new bounds. Doing it
+        // this way reuses the existing vector plumbing and keeps the
+        // active index bookkeeping inside ReferenceSlot.
+        const int idx = resizingRegionIndex;
+
+        // addLoopRegion appends a new one and makes it active; we want
+        // to keep the existing region at `idx`. Replace in place by
+        // adding the new one and deleting the old one at the end.
+        //
+        // Simpler and clearer: call selectLoopRegion(idx) to make sure
+        // it's active, then setLoopRangeNormalized() updates it in
+        // place (see ReferenceSlot.cpp — that method edits the active
+        // region if there is one).
+        slot.selectLoopRegion (idx);
+        slot.setLoopRangeNormalized (resizeStart, resizeEnd);
+    }
+
+    resizingRegionIndex = -1;
+    resizingStartEdge   = false;
+
+    refreshCursor();
     repaint();
 }
 
@@ -533,25 +654,39 @@ void WaveformView::finishDraggingEdge()
 
 void WaveformView::refreshCursor()
 {
-    if (draggingEdge != LoopEdge::none)
+    if (dragMode == DragMode::resizingEdge)
         return;
 
-    const auto pos = getMouseXYRelative();
-    const auto edge = edgeAtPosition ((float) pos.x);
+    // Only show the resize cursor when the edge is actually grabbable,
+    // i.e. when loops are enabled. When looping is off, regions are
+    // inert, so the cursor stays neutral everywhere.
+    const bool edgeGrabbable = slot.isLoopEnabled()
+                            && hoveredEdge != LoopEdge::none;
 
-    if (edge != hoveredEdge)
-    {
-        hoveredEdge = edge;
-        setMouseCursor (edge == LoopEdge::none
-                            ? juce::MouseCursor::NormalCursor
-                            : juce::MouseCursor::LeftRightResizeCursor);
-    }
+    setMouseCursor (edgeGrabbable
+                        ? juce::MouseCursor::LeftRightResizeCursor
+                        : juce::MouseCursor::NormalCursor);
 }
 
 void WaveformView::fireLoopRangePreview()
 {
-    if (onLoopRangePreviewChanged != nullptr)
-        onLoopRangePreviewChanged (loopSelectionStart, loopSelectionEnd);
+    if (onLoopRangePreviewChanged == nullptr)
+        return;
+
+    // Preview values come from whichever gesture is in progress:
+    // creating a new region, or resizing an existing one.
+    if (creatingRegion)
+    {
+        const float s = juce::jmin (createStart, createEnd);
+        const float e = juce::jmax (createStart, createEnd);
+        onLoopRangePreviewChanged (s, e);
+    }
+    else if (resizingRegionIndex >= 0)
+    {
+        const float s = juce::jmin (resizeStart, resizeEnd);
+        const float e = juce::jmax (resizeStart, resizeEnd);
+        onLoopRangePreviewChanged (s, e);
+    }
 }
 
 //==============================================================================
@@ -567,67 +702,163 @@ void WaveformView::mouseDown (const juce::MouseEvent& event)
         return;
     }
 
-    // Loop interaction is disabled while Follow is active.
+    // Loop interaction is disabled while Follow is active; the only
+    // thing left to do is seek. (Shift+drag is also blocked here — you
+    // can't create regions while following.)
     if (slot.isFollowMode())
     {
         seekToMouse (event);
         return;
     }
 
-    // Loop edge drag takes priority over seek, but only when the loop
-    // is visible and the click landed on one of its edges.
-    const auto edge = edgeAtPosition (event.position.x);
-    if (edge != LoopEdge::none && slot.isLoopEnabled())
+    // Shift+drag always creates a new region, regardless of whether
+    // Loop is currently enabled. This is the "draw a loop" gesture —
+    // there's no reason to require the user to press Loop first, and
+    // finishCreatingRegion() will auto-enable Loop after the drag
+    // commits. Placed BEFORE the disabled-loop early-out so it works
+    // when looping is off.
+    if (event.mods.isShiftDown())
     {
-        startDraggingEdge (edge);
+        beginCreatingRegion (event);
         return;
     }
 
-    if (event.mods.isShiftDown())
-        beginLoopSelection (event);
-    else
+    // Loops disabled: regions are inert. Clicking anywhere — including
+    // inside a region or on its edges / × — just seeks the playhead,
+    // exactly as if no regions existed.
+    if (! slot.isLoopEnabled())
+    {
+        dragMode = DragMode::seeking;
         seekToMouse (event);
+        return;
+    }
+
+    // 1. × on a region: delete it.
+    const auto hit = hitTestRegions (event.position);
+
+    if (hit.onCloseBox)
+    {
+        slot.removeLoopRegion (hit.regionIndex);
+
+        hoveredRegionIndex = -1;
+        hoveredEdge = LoopEdge::none;
+        refreshCursor();
+
+        repaint();
+        return;
+    }
+
+    // 2. Edge of a region: start resizing it. Also select it first, so
+    //    the status text and the active highlight follow the drag.
+    if (hit.regionIndex >= 0 && (hit.onStartEdge || hit.onEndEdge))
+    {
+        slot.selectLoopRegion (hit.regionIndex);
+        startResizingEdge (hit.regionIndex, hit.onStartEdge);
+        return;
+    }
+
+    // 3. Body of a region (no edge): select it. Does not seek; the
+    //    playhead stays where it is.
+    if (hit.regionIndex >= 0)
+    {
+        slot.selectLoopRegion (hit.regionIndex);
+        repaint();
+        return;
+    }
+
+    // 4. Anywhere else: seek the playhead. Start a seek-drag so the
+    //    user can scrub.
+    dragMode = DragMode::seeking;
+    seekToMouse (event);
 }
 
-void WaveformView::mouseMove (const juce::MouseEvent&)
+void WaveformView::mouseMove (const juce::MouseEvent& event)
 {
+    // Update hover state for cursor + × visibility.
+    if (slot.isLoaded() && ! slot.isFollowMode() && slot.isLoopEnabled())
+    {
+        const auto hit = hitTestRegions (event.position);
+
+        const int newHoveredRegion = hit.regionIndex;
+        LoopEdge newHoveredEdge = LoopEdge::none;
+
+        if (hit.onStartEdge)
+            newHoveredEdge = LoopEdge::start;
+        else if (hit.onEndEdge)
+            newHoveredEdge = LoopEdge::end;
+
+        if (newHoveredRegion != hoveredRegionIndex
+            || newHoveredEdge != hoveredEdge)
+        {
+            hoveredRegionIndex = newHoveredRegion;
+            hoveredEdge = newHoveredEdge;
+            repaint();
+        }
+    }
+    else if (hoveredRegionIndex != -1)
+    {
+        hoveredRegionIndex = -1;
+        hoveredEdge = LoopEdge::none;
+        repaint();
+    }
+
     refreshCursor();
 }
 
 void WaveformView::mouseExit (const juce::MouseEvent&)
 {
-    if (draggingEdge != LoopEdge::none)
+    if (dragMode != DragMode::none)
         return;
 
+    hoveredRegionIndex = -1;
     hoveredEdge = LoopEdge::none;
     setMouseCursor (juce::MouseCursor::NormalCursor);
+    repaint();
 }
 
 void WaveformView::mouseDrag (const juce::MouseEvent& event)
 {
-    if (draggingEdge != LoopEdge::none)
+    switch (dragMode)
     {
-        moveLoopEdge (draggingEdge, xToNormalized (event.position.x));
-        repaint();
-        return;
-    }
+        case DragMode::creatingRegion:
+            updateCreatingRegion (event);
+            return;
 
-    if (selectingLoop)
-        updateLoopSelection (event);
-    else
-        seekToMouse (event);
+        case DragMode::resizingEdge:
+            moveResizingEdge (event);
+            return;
+
+        case DragMode::seeking:
+            seekToMouse (event);
+            return;
+
+        case DragMode::none:
+        default:
+            return;
+    }
 }
 
 void WaveformView::mouseUp (const juce::MouseEvent&)
 {
-    if (draggingEdge != LoopEdge::none)
+    switch (dragMode)
     {
-        finishDraggingEdge();
-        return;
-    }
+        case DragMode::creatingRegion:
+            finishCreatingRegion();
+            return;
 
-    if (selectingLoop)
-        finishLoopSelection();
+        case DragMode::resizingEdge:
+            finishResizingEdge();
+            return;
+
+        case DragMode::seeking:
+            dragMode = DragMode::none;
+            refreshCursor();
+            return;
+
+        case DragMode::none:
+        default:
+            return;
+    }
 }
 
 void WaveformView::mouseDoubleClick (const juce::MouseEvent&)
@@ -635,19 +866,25 @@ void WaveformView::mouseDoubleClick (const juce::MouseEvent&)
     if (! slot.isLoaded())
         return;
 
-    // Loop clearing is disabled while Follow is active.
     if (slot.isFollowMode())
         return;
 
+    // Double-click on empty waveform area (not on a region, not on the
+    // ×): toggle loop enable/disable, matching the Loop button. This
+    // preserves the old "double-click clears the loop" convenience in a
+    // way that still makes sense with multiple regions.
+    const auto hit = hitTestRegions (getMouseXYRelative().toFloat());
+
+    if (hit.regionIndex >= 0)
+        return;   // double-click on a region: ignore
+
     if (slot.isLoopEnabled())
-    {
         slot.setLoopEnabled (false);
+    else
+        slot.setLoopEnabled (true);
 
-        // Loop just disappeared, so any hovered-edge state is stale.
-        refreshCursor();
-
-        repaint();
-    }
+    refreshCursor();
+    repaint();
 }
 
 void WaveformView::mouseWheelMove (const juce::MouseEvent&,
@@ -674,50 +911,115 @@ void WaveformView::seekToMouse (const juce::MouseEvent& event)
     repaint();
 }
 
-void WaveformView::beginLoopSelection (const juce::MouseEvent& event)
+
+
+
+juce::Rectangle<float> WaveformView::getCloseBoxBounds (int regionIndex) const
 {
-    selectingLoop = true;
-    loopSelectionStart = xToNormalized (event.position.x);
-    loopSelectionEnd = loopSelectionStart;
+    if (regionIndex < 0 || regionIndex >= slot.getNumLoopRegions())
+        return {};
 
-    fireLoopRangePreview();
+    const auto& r = slot.getLoopRegion (regionIndex);
+    const auto wf = getWaveformBounds();
 
-    repaint();
+    const float startX = wf.getX() + wf.getWidth() * r.startNorm;
+    const float endX   = wf.getX() + wf.getWidth() * r.endNorm;
+
+    const float boxSize = closeBoxSizePx * scale;
+
+    // Too narrow to host a box that doesn't overlap the other edge or
+    // fall outside the region: skip drawing it.
+    if (endX - startX < boxSize + 4.0f * scale)
+        return {};
+
+    // Top-right corner of the region, inset slightly so it doesn't sit
+    // flush against the region's end line.
+    return juce::Rectangle<float> (endX - boxSize - 2.0f * scale,
+                                   wf.getY() + 2.0f * scale,
+                                   boxSize,
+                                   boxSize);
 }
 
-void WaveformView::updateLoopSelection (const juce::MouseEvent& event)
+WaveformView::RegionHit WaveformView::hitTestRegions (juce::Point<float> pos) const
 {
-    loopSelectionEnd = xToNormalized (event.position.x);
+    RegionHit hit;
 
-    fireLoopRangePreview();
+    const int numRegions = slot.getNumLoopRegions();
 
-    repaint();
-}
+    if (numRegions <= 0)
+        return hit;
 
-void WaveformView::finishLoopSelection()
-{
-    selectingLoop = false;
-
-    auto start = juce::jmin (loopSelectionStart, loopSelectionEnd);
-    auto end   = juce::jmax (loopSelectionStart, loopSelectionEnd);
-
-    if (end - start >= minLoopWidthNorm)
+    // First pass: × boxes. They win over everything else, so a click on
+    // the × of an inactive region deletes it without also selecting it.
+    for (int i = numRegions - 1; i >= 0; --i)
     {
-        slot.setLoopRangeNormalized (start, end);
-        slot.setLoopEnabled (true);
+        const auto box = getCloseBoxBounds (i);
+
+        if (! box.isEmpty() && box.contains (pos))
+        {
+            hit.regionIndex = i;
+            hit.onCloseBox = true;
+            return hit;
+        }
     }
-    else
+
+    const auto wf = getWaveformBounds();
+
+    if (! wf.contains (pos))
+        return hit;
+
+    // Second pass: region bodies, topmost (active) first, then the rest
+    // in reverse index order so the most recently drawn overlapping
+    // region is the one picked.
+    const int activeIdx = slot.getActiveLoopIndex();
+
+    auto tryRegion = [&] (int i) -> bool
     {
-        // Too small to commit. Signal the owner to clear its preview.
-        if (onLoopRangePreviewChanged != nullptr)
-            onLoopRangePreviewChanged (-1.0f, -1.0f);
+        const auto& r = slot.getLoopRegion (i);
+        const float startX = wf.getX() + wf.getWidth() * r.startNorm;
+        const float endX   = wf.getX() + wf.getWidth() * r.endNorm;
+
+        if (pos.x < startX || pos.x > endX)
+            return false;
+
+        hit.regionIndex = i;
+
+        // Edge hit-test. Nearest edge wins when both are within reach.
+        const float distStart = std::abs (pos.x - startX);
+        const float distEnd   = std::abs (pos.x - endX);
+        const bool onStart = distStart <= edgeGrabRadiusPx;
+        const bool onEnd   = distEnd   <= edgeGrabRadiusPx;
+
+        if (onStart && onEnd)
+        {
+            if (distStart <= distEnd)
+                hit.onStartEdge = true;
+            else
+                hit.onEndEdge = true;
+        }
+        else if (onStart)
+            hit.onStartEdge = true;
+        else if (onEnd)
+            hit.onEndEdge = true;
+
+        return true;
+    };
+
+    if (activeIdx >= 0 && activeIdx < numRegions && tryRegion (activeIdx))
+        return hit;
+
+    for (int i = numRegions - 1; i >= 0; --i)
+    {
+        if (i == activeIdx)
+            continue;
+
+        if (tryRegion (i))
+            return hit;
     }
 
-    // The loop geometry just changed, so re-evaluate the cursor.
-    refreshCursor();
-
-    repaint();
+    return hit;
 }
+
 
 //==============================================================================
 
