@@ -688,6 +688,7 @@ void ReferenceMaxAudioProcessor::applySwapLR (juce::AudioBuffer<float>& buffer, 
 void ReferenceMaxAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
                                                 juce::MidiBuffer& midi)
 {
+    
     juce::ignoreUnused (midi);
     juce::ScopedNoDenormals noDenormals;
 
@@ -933,6 +934,19 @@ dawLufsMeter.pushSamples (buffer, 0, n);
                 const double offset = (double) offsetParams[(size_t) soloPhysical]->load();
                 soloRefSlot.setFollowTargetSeconds (dawPositionSeconds - offset);
             }
+
+            // Size the reference buffer to exactly `n` samples so FilterProcessor
+            // (which processes buffer.getNumSamples() samples) doesn't see trailing
+            // silence past n. If the host delivers blocks smaller than
+            // samplesPerBlock — which is normal on many hosts — the old code was
+            // feeding the filter a block of audio followed by silence, creating a
+            // step at every block boundary that the LR4 filter turned into an
+            // audible buzz once a filter was engaged.
+            refAnalysisBuffer.setSize (refAnalysisBuffer.getNumChannels(),
+                                    n,
+                                    false,   // don't keep existing content
+                                    false,   // don't clear extra space
+                                    true);   // avoid reallocating — already sized to samplesPerBlock
 
             refAnalysisBuffer.clear();
 
