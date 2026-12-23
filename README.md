@@ -1,4 +1,4 @@
-<img src="assets/Screenshot-6.png" />
+<img src="assets/Screenshot-7.png" />
 
 ### Svarog Referencer +
 
