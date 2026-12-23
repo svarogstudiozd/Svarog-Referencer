@@ -36,9 +36,9 @@ namespace Theme
     //==========================================================================
 
     inline const juce::Colour surfaceDeepest { 0xff080808 };
-    inline const juce::Colour surfaceBase    { 0xff262626 };
-    inline const juce::Colour surfaceRaised  { 0xff303030 };
-    inline const juce::Colour surfaceCard    { 0xff383838 };
+    inline const juce::Colour surfaceBase    { 0xff1e1e1e };
+    inline const juce::Colour surfaceRaised  { 0xff2a2a2a };
+    inline const juce::Colour surfaceCard    { 0xff323232 };
     inline const juce::Colour surfaceHover   { 0xff424242 };
 
     //==========================================================================
@@ -168,21 +168,21 @@ namespace Typography
 */
 namespace Shadow
 {
-    // Panel shadow: raised panels (filter bar, detail view, spectrum frame).
-    static constexpr int   panelOffsetY  = 3;
-    static constexpr int   panelBlur     = 6;
-    static constexpr float panelAlpha    = 0.75f;
+    // Flatter model: tight blur, small offset, lower opacity.
+    // Controls still read as slightly above the surface, but the
+    // depth is minimal — no soft halo around every button.
 
-    // Card shadow: controls inside panels (buttons).
-    static constexpr int   cardOffsetY   = 3;
-    static constexpr int   cardBlur      = 3;
-    static constexpr float cardAlpha     = 0.30f;
+    constexpr float cardOffsetY  = 1.0f;
+    constexpr float cardBlur     = 3.0f;
+    constexpr float cardAlpha    = 0.35f;
 
-    // Tile shadow: slot tiles. Darker than card shadow so the tiles
-    // read as more substantial than buttons.
-    static constexpr int   tileOffsetY   = 2;
-    static constexpr int   tileBlur      = 3;
-    static constexpr float tileAlpha     = 0.75f;
+    constexpr float tileOffsetY  = 1.0f;
+    constexpr float tileBlur     = 3.0f;
+    constexpr float tileAlpha    = 0.30f;
+
+    constexpr float panelOffsetY = 1.5f;
+    constexpr float panelBlur    = 6.0f;
+    constexpr float panelAlpha   = 0.35f;
 }
 
 /**

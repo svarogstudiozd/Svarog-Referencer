@@ -118,16 +118,18 @@ void SlotTile::paint (juce::Graphics& g)
     else
         base = Theme::surfaceCard.darker (0.25f);
 
-    // Selected tiles use a radial centre-bright fill with a red
-    // centre. Everything else uses the standard raised-control fill.
     if (selected && lf != nullptr)
     {
+        // Dim red gradient for the selected tile. Previously the centre
+        // was accentRed.brighter(0.15) — bright red, hard to miss. Now
+        // the centre sits at accentRed and the edge sinks further into
+        // accentRedDeep, so the whole tile reads as a dark, subdued red.
         const auto centre = bounds.getCentre();
         const auto radius = juce::jmax (bounds.getWidth(),
                                         bounds.getHeight()) * 0.55f;
 
-        const auto glowCentre = Theme::accentRed.brighter (0.15f);
-        const auto glowEdge   = base.darker (0.40f);
+        const auto glowCentre = Theme::accentRed.withAlpha (0.65f);
+        const auto glowEdge   = Theme::accentRedDeep.withAlpha (0.35f);
 
         juce::ColourGradient glow (glowCentre,
                                    centre.x, centre.y,
@@ -163,7 +165,7 @@ void SlotTile::paint (juce::Graphics& g)
     // Border: selected tiles get the accent, others get a subtle outline.
     if (selected)
     {
-        g.setColour (Theme::accentRedBright.withAlpha (0.8f));
+        g.setColour (Theme::accentRedBright.withAlpha (0.6f));
         g.drawRoundedRectangle (bounds.reduced (0.5f), Radius::control, 1.5f);
     }
     else

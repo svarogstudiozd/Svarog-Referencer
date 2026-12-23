@@ -581,24 +581,26 @@ else
         g.setGradientFill (glow);
         g.fillRoundedRectangle (bounds, cornerRadius);
     }
-    else
+     else
     {
         juce::Colour top, bottom;
 
         if (isDown)
         {
-            top    = base.darker (0.08f);
-            bottom = base.darker (0.18f);
+            top    = base.darker (0.06f);
+            bottom = base.darker (0.12f);
         }
         else if (isHighlighted)
         {
-            top    = base.brighter (0.20f);
-            bottom = base.darker (0.12f);
+            top    = base.brighter (0.10f);
+            bottom = base.darker (0.05f);
         }
         else
         {
-            top    = base.brighter (0.14f);
-            bottom = base.darker (0.18f);
+            // Flatter face: much smaller gradient spread. The button
+            // reads as a solid slab of colour, not a bevelled pill.
+            top    = base.brighter (0.06f);
+            bottom = base.darker (0.08f);
         }
 
         juce::ColourGradient grad (top,
@@ -679,6 +681,42 @@ void drawRecessedControl (juce::Graphics& g,
         clip.addRoundedRectangle (bounds, cornerRadius);
         g.reduceClipRegion (clip, {});
 
+            // Dim red backlight — radial gradient centred on the box, fading to
+            // transparent at the edges. Simulates a backlit LCD: brightest at
+            // the centre, dim toward the corners. Kept at low alpha so the
+            // underlying fill colour still reads; the red only tints.
+            {
+                juce::Graphics::ScopedSaveState saveBacklight (g);
+
+                juce::Path clip;
+                clip.addRoundedRectangle (bounds, cornerRadius);
+                g.reduceClipRegion (clip, {});
+
+                const auto centre = bounds.getCentre();
+                const float radius = juce::jmax (bounds.getWidth(),
+                                                bounds.getHeight()) * 0.75f;
+
+                // Centre: dim red, semi-transparent. Edge: same red at zero
+                // alpha — gradient in alpha only, so the tint stays red and
+                // doesn't darken to black at the corners.
+                const auto redCentre = Theme::accentRed.withAlpha (0.60f);
+                const auto redEdge   = Theme::accentRed.withAlpha (0.0f);
+
+                juce::ColourGradient grad (redCentre,
+                                        centre.x, centre.y,
+                                        redEdge,
+                                        centre.x + radius, centre.y,
+                                        true);   // radial
+
+                // Add a mid-stop so the falloff isn't purely linear — the red
+                // holds for the inner third then fades, which reads more like
+                // a glow than a spotlight.
+                grad.addColour (0.65, Theme::accentRed.withAlpha (0.19f));
+
+                g.setGradientFill (grad);
+                g.fillRect (bounds);
+            }
+
         {
             juce::Graphics::ScopedSaveState saveInner (g);
 
@@ -686,15 +724,18 @@ void drawRecessedControl (juce::Graphics& g,
             clipInner.addRoundedRectangle (bounds, cornerRadius);
             g.reduceClipRegion (clipInner, {});
 
-            constexpr float topFade    = 9.0f;
-            constexpr float bottomFade = 6.0f;
-            constexpr float sideFade   = 6.0f;
+            // Flatter inner shadow: shorter fade distances, tighter
+            // gradient stops, lower peak alpha. Reads as a slight lip
+            // around the well's edge rather than a deep inset.
+            constexpr float topFade    = 4.0f;
+            constexpr float bottomFade = 3.0f;
+            constexpr float sideFade   = 3.0f;
 
-            constexpr float topAlpha    = 0.55f;
-            constexpr float bottomAlpha = 0.30f;
-            constexpr float sideAlpha   = 0.30f;
+            constexpr float topAlpha    = 0.45f;
+            constexpr float bottomAlpha = 0.18f;
+            constexpr float sideAlpha   = 0.18f;
 
-            // Top
+            // Top — tightest falloff, strongest of the four sides.
             {
                 juce::ColourGradient grad (
                     juce::Colours::black.withAlpha (topAlpha),
@@ -702,11 +743,13 @@ void drawRecessedControl (juce::Graphics& g,
                     juce::Colours::black.withAlpha (0.0f),
                     bounds.getX(), bounds.getY() + topFade,
                     false);
+                grad.addColour (0.5, juce::Colours::black.withAlpha (topAlpha * 0.4f));
                 g.setGradientFill (grad);
                 g.fillRect (bounds.withHeight (topFade + 1.0f));
             }
 
-            // Bottom
+            // Bottom — very light; the well is lit from above, so the
+            // bottom edge barely darkens.
             {
                 juce::ColourGradient grad (
                     juce::Colours::black.withAlpha (bottomAlpha),
