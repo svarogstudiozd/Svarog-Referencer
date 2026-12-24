@@ -532,15 +532,20 @@ void ReferenceMaxAudioProcessor::prepareToPlay (double sampleRate, int samplesPe
 {
     const auto numChannels = juce::jmax (1, getTotalNumOutputChannels());
 
+    // ---- Slots ----
     for (auto& slot : slots)
     {
         if (slot != nullptr)
             slot->prepare (sampleRate, samplesPerBlock, numChannels);
     }
 
+    // ---- Gain smoothing ----
     gainSmoothed.reset (sampleRate, 0.005);
     gainSmoothed.setCurrentAndTargetValue (1.0f);
 
+    // ---- Filters ----
+    // Read the parameters once (with null-guards for the case where
+    // the parameter IDs haven't been registered yet in some host).
     const float lowHz  = filterLowXover  ? filterLowXover->load()  : 250.0f;
     const float highHz = filterHighXover ? filterHighXover->load() : 4000.0f;
     const int   solo   = filterSolo      ? (int) filterSolo->load() : 0;
@@ -553,6 +558,7 @@ void ReferenceMaxAudioProcessor::prepareToPlay (double sampleRate, int samplesPe
     refFilter.setCrossovers (lowHz, highHz);
     refFilter.setSolo (solo);
 
+    // ---- Analysers & meters ----
     dawAnalyzer.prepare (sampleRate);
     refAnalyzer.prepare (sampleRate);
 
@@ -560,30 +566,66 @@ void ReferenceMaxAudioProcessor::prepareToPlay (double sampleRate, int samplesPe
     lufsMeter.prepare (sampleRate, samplesPerBlock);
     dawLufsMeter.prepare (sampleRate, samplesPerBlock);
 
+    // ---- Reference processing buffers ----
     refAnalysisBuffer.setSize (numChannels,
                                juce::jmax (1, samplesPerBlock),
                                false, true, true);
 
     analyserScratch.setSize (numChannels,
                               juce::jmax (1, samplesPerBlock),
-                                false, true, true);
+                              false, true, true);
 
-
+    // ---- One-block input delay (existing) ----
     inputDelayBuffer.setSize (numChannels,
                               juce::jmax (1, samplesPerBlock),
                               false, true, true);
     inputDelayBuffer.clear();
     inputDelayPrimed = false;
 
-    setLatencySamples (samplesPerBlock);
+    // ---- Fixed-block I/O ring (FL Studio / variable-block hosts) ----
+    //
+    // The audio pipeline downstream assumes a stable block size. If a
+    // host delivers variable-size blocks (FL Studio can send as small
+    // as 1-sample blocks), we accumulate incoming audio in a ring until
+    // we have a full `processingBlockSize` chunk, process that, and
+    // drain the output ring back to the host in whatever size it asks.
+    //
+    // This costs one block of latency (reported below) — additive to
+    // the input delay line already in place.
+    processingBlockSize = juce::jmax (1, samplesPerBlock);
 
-    slowStep = 1.0f / (0.005f * (float) juce::jmax (1.0, sampleRate));   // 20 ms
+    const int ringCapacity = processingBlockSize * 2;   // two full blocks
 
-    // The transport-jump fade-out must complete within one block of
-    // audio: that is the headroom the one-block input delay gives us.
-    // Derive the step from the block size rather than a fixed time.
+    inputRing.setSize (numChannels, ringCapacity, false, true, true);
+    inputRing.clear();
+
+    outputRing.setSize (numChannels, ringCapacity, false, true, true);
+    outputRing.clear();
+
+    processBuffer.setSize (numChannels, processingBlockSize, false, true, true);
+    processBuffer.clear();
+
+    inputWritePos  = 0;
+    inputReadPos   = 0;
+    inputFill      = 0;
+
+    outputWritePos = 0;
+    outputReadPos  = 0;
+    outputFill     = 0;
+
+    // ---- Reported latency ----
+    // Two blocks: one for the input delay line, one for the fixed-block
+    // FIFO. The host's PDC compensates automatically.
+    setLatencySamples (2 * processingBlockSize);
+
+    // ---- Declick envelope rates ----
+    // 20 ms fade for mode switches and transport toggles.
+    slowStep = 1.0f / (0.005f * (float) juce::jmax (1.0, sampleRate));
+    // One block, for the transport-jump fade that must complete within
+    // the headroom the input delay line gives us.
     medStep  = 1.0f / (float) juce::jmax (1, samplesPerBlock);
 
+    // ---- Declick state reset ----
     declickPhase      = DeclickPhase::idle;
     declickReason     = DeclickReason::None;
     declickHoldFadeIn = false;
@@ -591,24 +633,28 @@ void ReferenceMaxAudioProcessor::prepareToPlay (double sampleRate, int samplesPe
     pendingModeChange    = -1;
     pendingTransportStop = false;
 
-        effectiveIsReferenceMode = listenMode ? (listenMode->load() >= 0.5f) : false;
+    effectiveIsReferenceMode = listenMode ? (listenMode->load() >= 0.5f) : false;
 
+    // ---- Reference-slot fade ----
     refSlotFade     = 1.0f;
     refSlotFadeStep = slowStep;
 
+    // ---- Transport tracking ----
     lastDawIsPlaying      = true;
     lastDawPositionSeen   = -1.0;
     lastListenModeIndex   = listenMode ? (int) listenMode->load() : 0;
     lastRefSourcePhysical = -1;
 
-    lastSessionBpm        = -1.0;   // <-- ADDED
-    lastSessionPosition   = -1.0;   // <-- ADDED
+    lastSessionBpm        = -1.0;
+    lastSessionPosition   = -1.0;
 
     lastKnownDawSeconds.store (-1.0);
 
+    // ---- Per-slot follow mode (restore from APVTS) ----
     for (int i = 0; i < maxReferenceSlots; ++i)
         slots[(size_t) i]->setFollowMode (followParams[(size_t) i]->load() >= 0.5f);
 
+    // ---- Playback state sync ----
     syncPlaybackState();
 }
 
@@ -624,6 +670,15 @@ void ReferenceMaxAudioProcessor::releaseResources()
     outputMeter.reset();
     lufsMeter.reset();
     dawLufsMeter.reset();
+    inputRing.clear();
+    outputRing.clear();
+    processBuffer.clear();
+    inputWritePos  = 0;
+    inputReadPos   = 0;
+    inputFill      = 0;
+    outputWritePos = 0;
+    outputReadPos  = 0;
+    outputFill     = 0;
 }
 
 bool ReferenceMaxAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
@@ -687,6 +742,113 @@ void ReferenceMaxAudioProcessor::applySwapLR (juce::AudioBuffer<float>& buffer, 
 
 void ReferenceMaxAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
                                                 juce::MidiBuffer& midi)
+{
+    juce::ScopedNoDenormals noDenormals;
+
+    const int n = buffer.getNumSamples();
+    if (n <= 0)
+        return;
+
+    // Push the host's incoming audio into the input ring.
+    pushInputRing (buffer, n);
+
+    // Process every full block currently available in the input ring.
+    // Usually this runs once per call (if n == processingBlockSize) or
+    // not at all (if n < processingBlockSize and we're still filling).
+    // If the host sends a burst larger than one block, the loop catches
+    // up.
+    while (inputFill >= processingBlockSize)
+    {
+        // Pull a full block from the input ring into processBuffer.
+        for (int ch = 0; ch < processBuffer.getNumChannels(); ++ch)
+        {
+            auto* dst = processBuffer.getWritePointer (ch);
+            auto* src = inputRing.getReadPointer (juce::jmin (ch, inputRing.getNumChannels() - 1));
+
+            for (int s = 0; s < processingBlockSize; ++s)
+                dst[s] = src[(inputReadPos + s) % inputRing.getNumSamples()];
+        }
+
+        inputReadPos = (inputReadPos + processingBlockSize) % inputRing.getNumSamples();
+        inputFill   -= processingBlockSize;
+
+        // Run the existing pipeline on the fixed-size block.
+        processBlockInternal (processBuffer, midi);
+
+        // Push the processed block into the output ring.
+        for (int ch = 0; ch < outputRing.getNumChannels(); ++ch)
+        {
+            auto* dst = outputRing.getWritePointer (ch);
+            auto* src = processBuffer.getReadPointer (juce::jmin (ch, processBuffer.getNumChannels() - 1));
+
+            for (int s = 0; s < processingBlockSize; ++s)
+                dst[(outputWritePos + s) % outputRing.getNumSamples()] = src[s];
+        }
+
+        outputWritePos = (outputWritePos + processingBlockSize) % outputRing.getNumSamples();
+        outputFill    += processingBlockSize;
+    }
+
+    // Pull `n` samples out of the output ring for the host. On the very
+    // first few blocks of a session the output ring is empty and we
+    // output silence — that's the one-block latency.
+    pullOutputRing (buffer, n);
+}
+
+void ReferenceMaxAudioProcessor::pushInputRing (const juce::AudioBuffer<float>& src,
+                                                int numSamples)
+{
+    const int ringSize = inputRing.getNumSamples();
+    const int chans    = juce::jmin (src.getNumChannels(), inputRing.getNumChannels());
+
+    for (int ch = 0; ch < chans; ++ch)
+    {
+        auto* dstRing = inputRing.getWritePointer (ch);
+        const auto* srcPtr = src.getReadPointer (ch);
+
+        for (int s = 0; s < numSamples; ++s)
+            dstRing[(inputWritePos + s) % ringSize] = srcPtr[s];
+    }
+
+    // Any extra input channels beyond what the ring holds: skip. Ring
+    // is sized to the plugin's channel count; host buffers can't have
+    // more channels than that at the top level.
+
+    inputWritePos = (inputWritePos + numSamples) % ringSize;
+    inputFill    += numSamples;
+}
+
+void ReferenceMaxAudioProcessor::pullOutputRing (juce::AudioBuffer<float>& dst,
+                                                 int numSamples)
+{
+    const int ringSize = outputRing.getNumSamples();
+    const int chans    = juce::jmin (dst.getNumChannels(), outputRing.getNumChannels());
+
+    const int toRead = juce::jmin (numSamples, outputFill);
+
+    for (int ch = 0; ch < chans; ++ch)
+    {
+        auto* dstPtr = dst.getWritePointer (ch);
+        const auto* srcRing = outputRing.getReadPointer (ch);
+
+        for (int s = 0; s < toRead; ++s)
+            dstPtr[s] = srcRing[(outputReadPos + s) % ringSize];
+
+        for (int s = toRead; s < numSamples; ++s)
+            dstPtr[s] = 0.0f;   // underrun (startup): silence
+    }
+
+    // Clear any remaining channels the host buffer has that we didn't
+    // fill above (mono host, stereo plugin, etc.).
+    for (int ch = chans; ch < dst.getNumChannels(); ++ch)
+        dst.clear (ch, 0, numSamples);
+
+    outputReadPos = (outputReadPos + toRead) % ringSize;
+    outputFill   -= toRead;
+}
+
+void ReferenceMaxAudioProcessor::processBlockInternal (juce::AudioBuffer<float>& buffer,
+                                                       juce::MidiBuffer& midi)
 {
     
     juce::ignoreUnused (midi);

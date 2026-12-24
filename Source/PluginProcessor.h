@@ -176,6 +176,43 @@ private:
     float refSlotFade     = 1.0f;
     float refSlotFadeStep = 0.0f;
 
+        // ---- Fixed-block I/O ring (FL Studio / variable-block hosts) ----
+
+    // Processing block size. Every call to processBlockInternal runs
+    // with this many samples, regardless of what the host hands us.
+    // Set to the host's reported samplesPerBlock in prepareToPlay.
+    int processingBlockSize = 512;
+
+    // Input ring: hosts write n samples, we read processingBlockSize
+    // at a time. Output ring: we write processingBlockSize, hosts read
+    // n at a time.
+    //
+    // Both are sized to hold at least one full block. Capacity is
+    // rounded up to a power of two so the index arithmetic is cheap.
+    juce::AudioBuffer<float> inputRing;
+    juce::AudioBuffer<float> outputRing;
+    int inputWritePos  = 0;
+    int inputReadPos   = 0;
+    int inputFill      = 0;   // samples currently in input ring (not yet processed)
+
+    int outputWritePos = 0;
+    int outputReadPos  = 0;
+    int outputFill     = 0;   // samples currently in output ring (not yet delivered)
+
+    // Scratch buffer for the "process exactly one full block" path.
+    // The existing per-block code operates on this instead of the
+    // host's buffer.
+    juce::AudioBuffer<float> processBuffer;
+
+    // Move all the current processBlock body into this method, which
+    // is called only when the rings have a full processing block ready.
+    void processBlockInternal (juce::AudioBuffer<float>& buffer,
+                               juce::MidiBuffer& midi);
+
+    // Ring helpers. All called from the audio thread only.
+    void pushInputRing  (const juce::AudioBuffer<float>& src, int numSamples);
+    void pullOutputRing (juce::AudioBuffer<float>& dst, int numSamples);
+
     std::atomic<double> lastKnownDawSeconds { -1.0 };
 
     static void applyMono (juce::AudioBuffer<float>& buffer, int n) noexcept;
