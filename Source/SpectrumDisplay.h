@@ -169,6 +169,7 @@ private:
     // analyzers. Called on a button press and whenever the analyzers are
     // (re)connected so they match the current button state.
     static int  detailFactorFor (GraphResolution r) noexcept;
+    static GraphResolution resolutionForDetailFactor (int factor) noexcept;
     void        applyResolution();
 
     bool deltaMode = false;

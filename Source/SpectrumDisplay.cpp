@@ -293,8 +293,23 @@ void SpectrumDisplay::setAnalyzers (SpectrumAnalyzer* dawAnalyzer,
     daw = dawAnalyzer;
     ref = refAnalyzer;
 
-    // Make the analyzers' transform size match the current button state
-    // (e.g. on editor (re)creation or after loading a session).
+    // The editors get destroyed and rebuilt when the plugin window closes
+    // and reopens, but the analyzers live on the processor and keep their
+    // detail factor. Read it back so the new editor starts in sync with
+    // what the analyzer is actually doing — otherwise `applyResolution()`
+    // below would overwrite the analyzer's saved "max" (or "low") back
+    // to the SpectrumDisplay's default "mid".
+    if (daw != nullptr)
+    {
+        resolution = resolutionForDetailFactor (daw->getDetailFactor());
+        resolutionButton.setButtonText (
+            resolution == GraphResolution::low ? "low"
+          : resolution == GraphResolution::mid ? "mid"
+                                               : "max");
+    }
+
+    // Now push it back to the analyzers — a no-op when the value already
+    // matches, and the correct value when it doesn't.
     applyResolution();
 }
 
@@ -308,6 +323,17 @@ int SpectrumDisplay::detailFactorFor (GraphResolution r) noexcept
     }
 
     return 2;
+}
+
+SpectrumDisplay::GraphResolution SpectrumDisplay::resolutionForDetailFactor (int factor) noexcept
+{
+    switch (factor)
+    {
+        case 3:  return GraphResolution::low;
+        case 1:  return GraphResolution::max;
+        case 2:
+        default: return GraphResolution::mid;
+    }
 }
 
 void SpectrumDisplay::applyResolution()

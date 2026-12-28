@@ -115,10 +115,16 @@ juce::Font getTextButtonFont (juce::TextButton& button, int buttonHeight) overri
         const bool isPrimary = ! isOn
                             && offColour.getARGB() == Theme::accentRed.getARGB();
 
-        juce::Colour base = (isOn || isPrimary) ? onColour : offColour;
-
+        // A disabled button should never show the engaged red under
+        // the dim. When a caller disables a button that was previously
+        // toggled on (Loop, Offset), toggleState stays true — without
+        // this the dimmed base = onColour.dimmed leaves a dark-red
+        // tint behind. Force the "off" colour when disabled.
+        juce::Colour base;
         if (! isEnabled)
-            base = base.withMultipliedBrightness (0.55f);
+            base = offColour.withMultipliedBrightness (0.55f);
+        else
+            base = (isOn || isPrimary) ? onColour : offColour;
 
         // Use the shared depth helper for the button's face. This gives
         // every button in the plugin the same gradient, top highlight,
@@ -699,8 +705,8 @@ void drawRecessedControl (juce::Graphics& g,
                 // Centre: dim red, semi-transparent. Edge: same red at zero
                 // alpha — gradient in alpha only, so the tint stays red and
                 // doesn't darken to black at the corners.
-                const auto redCentre = Theme::accentRed.withAlpha (0.60f);
-                const auto redEdge   = Theme::accentRed.withAlpha (0.0f);
+                const auto redCentre = Theme::surfaceDeepest;
+                const auto redEdge   = Theme::surfaceDeepest;
 
                 juce::ColourGradient grad (redCentre,
                                         centre.x, centre.y,
@@ -711,7 +717,7 @@ void drawRecessedControl (juce::Graphics& g,
                 // Add a mid-stop so the falloff isn't purely linear — the red
                 // holds for the inner third then fades, which reads more like
                 // a glow than a spotlight.
-                grad.addColour (0.65, Theme::accentRed.withAlpha (0.19f));
+                grad.addColour (0.95, Theme::surfaceDeepest.withAlpha (0.19f));
 
                 g.setGradientFill (grad);
                 g.fillRect (bounds);

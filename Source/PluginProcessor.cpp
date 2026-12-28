@@ -1229,6 +1229,13 @@ void ReferenceMaxAudioProcessor::getStateInformation (juce::MemoryBlock& destDat
             state.setProperty (prefix + "_end",   region.endNorm,   nullptr);
         }
 
+            // Persist the analyser detail factor (the "Q:" setting). Both
+            // analysers are driven together by the Q button, so save the DAW
+            // one's factor; on load the same value is applied to both.
+            state.setProperty ("analyserDetailFactor",
+                            dawAnalyzer.getDetailFactor(),
+                            nullptr);
+
     sessionTimer.writeToTree (state);
 
     if (auto xml = state.createXml())
@@ -1356,7 +1363,17 @@ if (loopCount > 0)
 
         sessionTimer.readFromTree (state);   // <-- ADDED
 
-        // Push the restored minutes value into the SessionTimer.[cite: 13]
+                // Restore the analyser detail factor. Older sessions don't have
+        // this property, so fall back to the default 2 (mid).
+        {
+            const int savedDetail =
+                (int) state.getProperty ("analyserDetailFactor", 2);
+
+            dawAnalyzer.setDetailFactor (juce::jlimit (1, 8, savedDetail));
+            refAnalyzer.setDetailFactor (juce::jlimit (1, 8, savedDetail));
+        }
+
+        // Push the restored minutes value into the SessionTimer.
         if (autoPauseMinutesParam != nullptr)
         {
             const int minutes = juce::jlimit (1, 60,

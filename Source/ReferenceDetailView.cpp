@@ -378,9 +378,27 @@ void ReferenceDetailView::updateLoopButtonEnabledState (bool followIsOn)
     loopButton.setEnabled (! followIsOn);
 
     if (followIsOn)
+    {
+        // Loop is disabled while Follow is active. Clear the toggle
+        // state so a previously-engaged Loop button doesn't keep
+        // showing red under the disabled dim. Re-enabled later, the
+        // toggle state is re-synced to the slot's actual loopEnabled.
+        loopButton.setToggleState (false, juce::dontSendNotification);
         loopButton.setTooltip ("Loop is disabled while Follow is active.");
+    }
     else
+    {
         loopButton.setTooltip ("");
+
+        // Restore the toggle state from the slot — the slot's loop
+        // flag may still be true from before Follow was engaged.
+        if (! isNoSlotMode())
+        {
+            auto& slot = processor.getSlot (currentLogicalIndex);
+            loopButton.setToggleState (slot.isLoopEnabled(),
+                                       juce::dontSendNotification);
+        }
+    }
 }
 
 void ReferenceDetailView::toggleFollow()
@@ -669,12 +687,17 @@ void ReferenceDetailView::updateOffsetButtonState()
     const bool followOn = currentFollowParam->getValue() >= 0.5f;
     const bool positionKnown = processor.getLastKnownDawSeconds() >= 0.0;
 
-    offsetButton.setEnabled (followOn && positionKnown);
+    const bool enabled = followOn && positionKnown;
+    offsetButton.setEnabled (enabled);
 
     const auto& range = currentOffsetParam->getNormalisableRange();
     const float offsetSec = range.convertFrom0to1 (currentOffsetParam->getValue());
 
-    const bool engaged = std::abs (offsetSec) >= 0.05f;
+    // Only show the "engaged" (red) state when the button is enabled.
+    // A disabled Offset button is a grey unavailable control — showing
+    // it red while the user can't interact with it leaves a red tint
+    // under the disabled dim that reads as "still active".
+    const bool engaged = enabled && (std::abs (offsetSec) >= 0.05f);
 
     offsetButton.setToggleState (engaged, juce::dontSendNotification);
 
