@@ -8,7 +8,7 @@ Built/vibe coded with JUCE as a personal project. Shared because it might be use
 
 | | |
 |---|---|
-| **Status** | v0.1.1 — early, unsigned |
+| **Status** | v0.1.3 — early, unsigned |
 | **Formats** | AU, VST3 (macOS) · VST3 (Windows) |
 | **Tested with** | Logic Pro, Cubase, Luna (macOS) · Reaper (Windows) |
 

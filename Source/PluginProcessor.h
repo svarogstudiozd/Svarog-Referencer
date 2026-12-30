@@ -10,6 +10,7 @@
 #include <array>
 #include <atomic>
 #include <memory>
+#include "AutoSync.h"
 
 class ReferenceMaxAudioProcessor : public juce::AudioProcessor,
                                    public juce::AudioProcessorValueTreeState::Listener,
@@ -86,6 +87,31 @@ public:
         return lastKnownDawSeconds.load();
     }
 
+        // Called by the UI when the user presses Sync in Auto mode.
+    // Starts capture, then (on the message thread) grabs the reference
+    // window, runs the correlator, and writes the offset into
+    // follow_offset_<slot> for the current slot.
+    void startAutoSync();
+
+    // Internal: called from processBlock to advance the capture.
+    void advanceAutoSyncCapture (const juce::AudioBuffer<float>& buffer, int n) noexcept;
+
+    // Internal: called on the message thread when capture completes.
+    void finishAutoSync (int captureSampleRate);
+
+    // Auto-sync state — polled by the detail view's timer to know when
+    // the audio-thread capture has finished and the correlator can run.
+    bool getAutoSyncCaptureActive() const noexcept { return autoSyncCaptureActive.load(); }
+    bool getAutoSyncJobInFlight()   const noexcept { return autoSyncJobInFlight.load(); }
+    int  getAutoSyncCaptureSampleRate() const noexcept { return autoSyncCaptureSampleRate; }
+    double getAutoSyncCaptureSeconds() const noexcept { return autoSyncCaptureSeconds; }
+    bool isAutoSyncMode() const noexcept { return autoSyncParam != nullptr && autoSyncParam->load() >= 0.5f; }
+
+    // Called by the worker thread from finishAutoSync with the correlator
+    // result. Writes the offset into the follow_offset parameter (on the
+    // message thread) and stores the last-result metadata.
+    void storeAutoSyncResult (const AutoSync::Result& result);
+
     juce::AudioProcessorValueTreeState apvts;
 
     static constexpr int maxReferenceSlots = ReferenceSlot::maxSlots;
@@ -107,6 +133,7 @@ private:
     std::array<std::atomic<float>*, maxReferenceSlots> gainParams {};
     std::array<std::atomic<float>*, maxReferenceSlots> followParams {};
     std::array<std::atomic<float>*, maxReferenceSlots> offsetParams {};
+    std::array<std::atomic<float>*, maxReferenceSlots> manualOffsetParams {};
     std::array<std::atomic<float>*, maxReferenceSlots> matchParams {};
 
 
@@ -138,6 +165,41 @@ private:
 
     juce::AudioBuffer<float> refAnalysisBuffer;
     juce::AudioBuffer<float> analyserScratch;   // for feeding the analyser in Sides mode
+
+        // ---- Auto-sync capture ----------------------------------------------
+    //
+    // When the user presses Sync in Auto mode, the audio thread starts
+    // accumulating the DAW's incoming audio into this buffer while the
+    // message thread grabs a matching window from the reference slot
+    // and runs the correlator. Capture stops after a fixed duration.
+    //
+    // The capture is done on the audio thread (no allocations, just
+    // copies into a pre-allocated buffer) so it doesn't glitch the
+    // audio path.
+    static constexpr double autoSyncCaptureSeconds = 5.0;
+    static constexpr double autoSyncMinConfidence  = 0.35;  // 0..1, see below
+
+    juce::AudioBuffer<float> autoSyncCaptureBuffer;   // mono, sized in prepareToPlay
+    std::atomic<int>         autoSyncCaptureWrite { 0 };   // write pos in samples
+    std::atomic<bool>        autoSyncCaptureActive { false };
+    std::atomic<int>         autoSyncCaptureLength { 0 };   // samples to capture
+    int                      autoSyncCaptureSampleRate = 0;  // plugin rate
+    int                      autoSyncCaptureNominalRate = 8000;  // downsampled rate for correlation
+    std::atomic<double>      autoSyncCaptureStartSeconds { -1.0 };  // DAW position at capture start
+
+    // Result of the last auto-sync run (for the UI to display).
+    std::atomic<float> autoSyncLastOffsetSeconds { 0.0f };
+    std::atomic<float> autoSyncLastConfidence    { 0.0f };
+    std::atomic<bool>  autoSyncLastRunValid      { false };
+
+    // True while a worker-thread auto-sync job is running. Prevents
+    // re-entry if the user clicks Sync multiple times in quick
+    // succession. Also keeps getAutoSyncCaptureActive() returning true
+    // while the worker computes, so the UI shows "Syncing..." for the
+    // full duration.
+    std::atomic<bool> autoSyncJobInFlight { false };
+
+    std::atomic<float>* autoSyncParam = nullptr;   // bool as 0/1
 
     // One block of input delay. Placed *before* the filters so the
     // filters never see a transport jump as a step input. Reported to

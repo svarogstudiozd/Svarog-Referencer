@@ -92,7 +92,7 @@ ReferenceDetailView::ReferenceDetailView (ReferenceMaxAudioProcessor& p)
     followButton.getProperties().set ("fontSize", 13.0f);
 
     matchButton.setClickingTogglesState (false);
-    matchButton.onClick = [this] { onMatchButtonClicked(); };
+    matchButton.onSingleClick = [this] { onMatchButtonClicked(); };
     matchButton.onDoubleClick = [this]
     {
         if (! isLearning && ! isNoSlotMode())
@@ -111,12 +111,35 @@ ReferenceDetailView::ReferenceDetailView (ReferenceMaxAudioProcessor& p)
     matchButton.getProperties().set ("fontSize", 13.0f);
 
     offsetButton.setClickingTogglesState (false);
-    offsetButton.onClick = [this] { onOffsetButtonClicked(); };
+    offsetButton.onSingleClick = [this] { onOffsetButtonClicked(); };
     offsetButton.onDoubleClick = [this] { onOffsetButtonDoubleClicked(); };
     offsetButton.setInterceptsMouseClicks (true, true);
     addAndMakeVisible (offsetButton);
 
     offsetButton.getProperties().set ("fontSize", 13.0f);
+
+    autoSyncButton.setClickingTogglesState (false);
+    autoSyncButton.setTooltip ("Toggle auto-sync (correlate DAW and Reference audio) "
+                                "or manual sync (use current transport position).");
+    autoSyncButton.getProperties().set ("fontSize", 13.0f);
+    autoSyncButton.setColour (juce::TextButton::buttonColourId, Theme::panel);
+    autoSyncButton.setColour (juce::TextButton::buttonOnColourId, Theme::accentRed);
+    autoSyncButton.setColour (juce::TextButton::textColourOffId, Theme::textPrimary);
+    autoSyncButton.setColour (juce::TextButton::textColourOnId, juce::Colours::white);
+    autoSyncButton.onClick = [this]
+    {
+        // Toggle the APVTS parameter; the label updates via the listener.
+        if (auto* autoParam = processor.apvts.getParameter ("auto_sync"))
+        {
+            const bool newValue = ! (autoParam->getValue() >= 0.5f);
+            autoParam->beginChangeGesture();
+            autoParam->setValueNotifyingHost (newValue ? 1.0f : 0.0f);
+            autoParam->endChangeGesture();
+        }
+    };
+    addAndMakeVisible (autoSyncButton);
+
+    processor.apvts.addParameterListener ("auto_sync", this);
 
     playheadTimeLabel.setText ("--:--", juce::dontSendNotification);
     playheadTimeLabel.setFont (juce::Font (juce::FontOptions (ReferenceMaxLookAndFeel::getInterBold()).withHeight (14.0f)));
@@ -166,6 +189,10 @@ ReferenceDetailView::ReferenceDetailView (ReferenceMaxAudioProcessor& p)
     attachToSlot();
 
     startTimerHz (30);
+
+
+    if (auto* autoParam = processor.apvts.getParameter ("auto_sync"))
+        autoSyncButton.setButtonText (autoParam->getValue() >= 0.5f ? "A" : "M");
 }
 
 ReferenceDetailView::~ReferenceDetailView()
@@ -278,6 +305,9 @@ void ReferenceDetailView::attachToSlot()
 
     const juce::String offsetParamID = "follow_offset_" + juce::String (paramNum);
     currentOffsetParam = processor.apvts.getParameter (offsetParamID);
+
+    const juce::String manualOffsetParamID = "follow_offset_manual_" + juce::String (paramNum);
+    currentManualOffsetParam = processor.apvts.getParameter (manualOffsetParamID);
 
     updateReplaceButtonLabel();
     updateMatchButtonText();
@@ -607,6 +637,19 @@ void ReferenceDetailView::updateMatchButtonPulse()
     matchButton.setColour (juce::TextButton::buttonOnColourId, pulsed);
 }
 
+void ReferenceDetailView::updateSyncButtonPulse()
+{
+    // Same pulse as the Match button, but drives the Sync button while
+    // auto-sync is capturing / correlating.
+    const double elapsedMs = juce::Time::getMillisecondCounterHiRes() - syncPulseStartMs;
+    const double phase = elapsedMs / 1000.0 * juce::MathConstants<double>::twoPi * pulseHz;
+    const float  t = (float) ((std::sin (phase) + 1.0) * 0.5);
+    const float  brightness = 0.55f + 0.45f * t;
+
+    const auto pulsed = Theme::accentRed.withMultipliedBrightness (brightness);
+    offsetButton.setColour (juce::TextButton::buttonOnColourId, pulsed);
+}
+
 //==============================================================================
 
 static juce::String formatOffsetSeconds (float seconds)
@@ -615,21 +658,24 @@ static juce::String formatOffsetSeconds (float seconds)
     const juce::String sign = (seconds < 0.0f) ? "-" : "+";
 
     if (absV < 60.0f)
-    {
-        return sign + juce::String (absV, 1);
-    }
+        return sign + juce::String (absV, 2);
 
     const int totalSeconds = (int) absV;
     const int minutes      = totalSeconds / 60;
     const int secs         = totalSeconds % 60;
-    const int tenths       = (int) std::round ((absV - (float) totalSeconds) * 10.0f);
+    const int hundredths   = (int) std::round ((absV - (float) totalSeconds) * 100.0f);
 
-    int t = juce::jlimit (0, 9, tenths);
+    int h = juce::jlimit (0, 99, hundredths);
 
     return sign
          + juce::String (minutes)
-         + "." + juce::String (secs).paddedLeft ('0', 2)
-         + "." + juce::String (t);
+         + ":" + juce::String (secs).paddedLeft ('0', 2)
+         + "." + juce::String (h).paddedLeft ('0', 2);
+}
+
+juce::RangedAudioParameter* ReferenceDetailView::activeOffsetParam() const noexcept
+{
+    return processor.isAutoSyncMode() ? currentOffsetParam : currentManualOffsetParam;
 }
 
 void ReferenceDetailView::onOffsetButtonClicked()
@@ -640,6 +686,19 @@ void ReferenceDetailView::onOffsetButtonClicked()
     if (currentFollowParam->getValue() < 0.5f)
         return;
 
+    const bool autoMode = processor.apvts.getParameter ("auto_sync")->getValue() >= 0.5f;
+
+    if (autoMode)
+    {
+        // Kick off the auto-sync capture. The processor will run the
+        // correlator once the capture fills; the offset is written into
+        // follow_offset_<slot> directly by the processor.
+        syncPulseStartMs = juce::Time::getMillisecondCounterHiRes();
+        processor.startAutoSync();
+        return;
+    }
+
+    // Manual mode — existing behaviour.
     const double dawSeconds = processor.getLastKnownDawSeconds();
 
     if (dawSeconds < 0.0)
@@ -647,12 +706,15 @@ void ReferenceDetailView::onOffsetButtonClicked()
 
     const double clamped = juce::jlimit (-120.0, 120.0, dawSeconds);
 
-    const auto& range = currentOffsetParam->getNormalisableRange();
+    if (currentManualOffsetParam == nullptr)
+        return;
+
+    const auto& range = currentManualOffsetParam->getNormalisableRange();
     const float normalized = range.convertTo0to1 ((float) clamped);
 
-    currentOffsetParam->beginChangeGesture();
-    currentOffsetParam->setValueNotifyingHost (normalized);
-    currentOffsetParam->endChangeGesture();
+    currentManualOffsetParam->beginChangeGesture();
+    currentManualOffsetParam->setValueNotifyingHost (normalized);
+    currentManualOffsetParam->endChangeGesture();
 
     updateOffsetButtonState();
     updateOffsetTooltip();
@@ -660,15 +722,17 @@ void ReferenceDetailView::onOffsetButtonClicked()
 
 void ReferenceDetailView::onOffsetButtonDoubleClicked()
 {
-    if (isNoSlotMode() || currentOffsetParam == nullptr)
+    auto* offsetParam = activeOffsetParam();
+
+    if (isNoSlotMode() || offsetParam == nullptr)
         return;
 
-    const auto& range = currentOffsetParam->getNormalisableRange();
+    const auto& range = offsetParam->getNormalisableRange();
     const float normalized = range.convertTo0to1 (0.0f);
 
-    currentOffsetParam->beginChangeGesture();
-    currentOffsetParam->setValueNotifyingHost (normalized);
-    currentOffsetParam->endChangeGesture();
+    offsetParam->beginChangeGesture();
+    offsetParam->setValueNotifyingHost (normalized);
+    offsetParam->endChangeGesture();
 
     updateOffsetButtonState();
     updateOffsetTooltip();
@@ -676,13 +740,19 @@ void ReferenceDetailView::onOffsetButtonDoubleClicked()
 
 void ReferenceDetailView::updateOffsetButtonState()
 {
-    if (isNoSlotMode() || currentFollowParam == nullptr || currentOffsetParam == nullptr)
+    auto* offsetParam = activeOffsetParam();
+
+    if (isNoSlotMode() || currentFollowParam == nullptr || offsetParam == nullptr)
     {
         offsetButton.setEnabled (false);
         offsetButton.setToggleState (false, juce::dontSendNotification);
-        offsetButton.setButtonText ("Offset");
+        offsetButton.setButtonText ("Sync");
         return;
     }
+
+    // Reset the pulse colour so a finished auto-sync leaves the button in
+    // the standard engaged/neutral red, not the last pulsed shade.
+    offsetButton.setColour (juce::TextButton::buttonOnColourId, Theme::accentRed);
 
     const bool followOn = currentFollowParam->getValue() >= 0.5f;
     const bool positionKnown = processor.getLastKnownDawSeconds() >= 0.0;
@@ -690,8 +760,8 @@ void ReferenceDetailView::updateOffsetButtonState()
     const bool enabled = followOn && positionKnown;
     offsetButton.setEnabled (enabled);
 
-    const auto& range = currentOffsetParam->getNormalisableRange();
-    const float offsetSec = range.convertFrom0to1 (currentOffsetParam->getValue());
+    const auto& range = offsetParam->getNormalisableRange();
+    const float offsetSec = range.convertFrom0to1 (offsetParam->getValue());
 
     // Only show the "engaged" (red) state when the button is enabled.
     // A disabled Offset button is a grey unavailable control — showing
@@ -701,19 +771,21 @@ void ReferenceDetailView::updateOffsetButtonState()
 
     offsetButton.setToggleState (engaged, juce::dontSendNotification);
 
-    if (! engaged)
-    {
-        offsetButton.setButtonText ("Offset");
-        return;
-    }
+    offsetButton.setButtonText (engaged
+        ? "Sync " + formatOffsetSeconds (offsetSec) + " s"
+        : "Sync");
 
-    offsetButton.setButtonText ("Offset " + formatOffsetSeconds (offsetSec) + " s");
-    repaint(); 
+    // Repaint the parent so the button's shadow updates (an engaged button
+    // casts a red glow; without this, that glow can linger after switching
+    // A/M or after a sync finishes).
+    repaint();
 }
 
 void ReferenceDetailView::updateOffsetTooltip()
 {
-    if (isNoSlotMode() || currentFollowParam == nullptr || currentOffsetParam == nullptr)
+    auto* offsetParam = activeOffsetParam();
+
+    if (isNoSlotMode() || currentFollowParam == nullptr || offsetParam == nullptr)
     {
         offsetButton.setTooltip ("Enable Follow (Sync) first to set an offset.");
         return;
@@ -727,11 +799,15 @@ void ReferenceDetailView::updateOffsetTooltip()
         return;
     }
 
-    const auto& range = currentOffsetParam->getNormalisableRange();
-    const float offsetSec = range.convertFrom0to1 (currentOffsetParam->getValue());
+    const auto& range = offsetParam->getNormalisableRange();
+    const float offsetSec = range.convertFrom0to1 (offsetParam->getValue());
 
-    offsetButton.setTooltip ("Offset set to: " + formatOffsetSeconds (offsetSec) + " s\n"
-                             "Click to capture the current DAW transport position.\n"
+    const juce::String action = processor.isAutoSyncMode()
+        ? "Click to auto-correlate against the reference."
+        : "Click to capture the current DAW transport position.";
+
+    offsetButton.setTooltip ("Sync set to: " + formatOffsetSeconds (offsetSec) + " s\n"
+                             + action + "\n"
                              "Double-click to reset to 0.");
 }
 
@@ -752,6 +828,7 @@ void ReferenceDetailView::refresh()
     replaceButton.setVisible (! noSlots);
     loopButton.setVisible (! noSlots);
     followButton.setVisible (! noSlots);
+    autoSyncButton.setVisible (! noSlots);
     matchButton.setVisible (! noSlots);
     offsetButton.setVisible (! noSlots);
     gainLabel.setVisible (! noSlots);
@@ -832,7 +909,7 @@ void ReferenceDetailView::paint (juce::Graphics& g)
     {
         const auto drawShadow = [&] (juce::Component& c)
         {
-            if (! c.isEnabled())
+            if (! c.isVisible() || ! c.isEnabled())
                 return;
 
             if (auto* button = dynamic_cast<juce::Button*> (&c))
@@ -864,6 +941,21 @@ void ReferenceDetailView::paint (juce::Graphics& g)
                     statusRect,
                     juce::Justification::centredLeft,
                     false);
+    }
+
+        // A short horizontal dash between the Auto/Manual toggle and the
+    // Sync button so the pair reads as "mode → action" (A/M feeds Sync).
+    {
+        const auto a = autoSyncButton.getBounds().toFloat();
+        const auto s = offsetButton.getBounds().toFloat();
+
+        const float gapW    = s.getX() - a.getRight();
+        const float centreY = a.getCentreY();
+        const float dashW   = juce::jmax (2.0f, juce::jmin (gapW - 2.0f, 6.0f * currentScale));
+        const float dashX   = a.getRight() + (gapW - dashW) * 0.5f;
+
+        g.setColour (Theme::greyMid);
+        g.drawLine (dashX, centreY, dashX + dashW, centreY, 2.0f);
     }
 }
 
@@ -952,6 +1044,7 @@ void ReferenceDetailView::resized()
 
         titleLabel.setBounds (header);
         fileLabel.setBounds ({});
+        return;
     }
     else
     {
@@ -984,6 +1077,7 @@ void ReferenceDetailView::resized()
     const int playheadWidth   = juce::roundToInt (44.0f * s);
     const int loopButtonW     = juce::roundToInt (92.0f * s);
     const int followButtonW   = juce::roundToInt (92.0f * s);
+    const int autoSyncButtonW = juce::roundToInt (26.0f * s);   // small toggle
     const int offsetButtonW   = juce::roundToInt (92.0f * s);
     const int statusWidth     = juce::roundToInt (200.0f * s);
     const int statusLeftPad   = juce::roundToInt (12.0f * s);
@@ -1021,6 +1115,13 @@ void ReferenceDetailView::resized()
     followButton.setBounds (lx, rowY, followButtonW, rowH);
     lx += followButtonW + normalGap;
 
+    // Small A/M toggle sits immediately to the left of the Sync button,
+    // with a small gap; the dash drawn in paint() connects them so the
+    // pair reads as "mode → action".
+    autoSyncButton.setBounds (lx, rowY, autoSyncButtonW, rowH);
+    lx += autoSyncButtonW + juce::roundToInt (9.0f * s);
+
+
     offsetButton.setBounds (lx, rowY, offsetButtonW, rowH);
     lx += offsetButtonW + normalGap;
 
@@ -1040,14 +1141,41 @@ void ReferenceDetailView::timerCallback()
         updateMatchButtonPulse();
         updateTimeDisplay();
         updateMatchButtonText();
-        updateOffsetButtonState();
     }
-        if (auto* parent = getParentComponent())
+
+    if (auto* parent = getParentComponent())
     {
         if (auto* grid = dynamic_cast<SlotGrid*>(parent))
-        {
             grid->refresh();
-        }
+    }
+
+    // Poll for auto-sync completion. The processor's capture runs on the
+    // audio thread; when it finishes, we run the correlator here on the
+    // message thread and write the resulting offset.
+    if (! processor.getAutoSyncCaptureActive())
+        processor.finishAutoSync (processor.getAutoSyncCaptureSampleRate());
+
+    // The Sync button stays in its "calculating" state (pulsing red) for
+    // the whole capture + correlate window, then reverts to the normal
+    // Sync / Sync +X.XX s display once the job finishes.
+    const bool autoSyncRunning = processor.getAutoSyncCaptureActive()
+                              || processor.getAutoSyncJobInFlight();
+
+    if (autoSyncRunning)
+    {
+        // Count down the capture window in whole seconds, then hold "1"
+        // through the brief correlation that follows.
+        const double captureSeconds = processor.getAutoSyncCaptureSeconds();
+        const double elapsed = (juce::Time::getMillisecondCounterHiRes() - syncPulseStartMs) / 1000.0;
+        const int remaining = juce::jmax (1, (int) std::ceil (captureSeconds - elapsed));
+
+        offsetButton.setButtonText ("Syncing " + juce::String (remaining));
+        offsetButton.setToggleState (true, juce::dontSendNotification);
+        updateSyncButtonPulse();
+    }
+    else if (! isNoSlotMode())
+    {
+        updateOffsetButtonState();
     }
 }
 
@@ -1107,6 +1235,23 @@ void ReferenceDetailView::updateTimeDisplay()
 void ReferenceDetailView::changeListenerCallback (juce::ChangeBroadcaster*)
 {
     refresh();
+}
+
+void ReferenceDetailView::parameterChanged (const juce::String& id, float)
+{
+    if (id == "auto_sync")
+    {
+        if (auto* p = processor.apvts.getParameter ("auto_sync"))
+        {
+            const bool autoOn = p->getValue() >= 0.5f;
+            autoSyncButton.setButtonText (autoOn ? "A" : "M");
+        }
+
+        // The Sync button reflects the *active* mode's offset, so refresh
+        // its label/state when A/M is toggled.
+        updateOffsetButtonState();
+        updateOffsetTooltip();
+    }
 }
 
 //==============================================================================

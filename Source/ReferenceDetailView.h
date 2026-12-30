@@ -12,6 +12,7 @@
 class ReferenceDetailView : public juce::Component,
                             public juce::FileDragAndDropTarget,
                             public juce::ChangeListener,
+                            public juce::AudioProcessorValueTreeState::Listener,
                             private juce::Timer
 {
 public:
@@ -28,6 +29,8 @@ public:
 
     void changeListenerCallback (juce::ChangeBroadcaster* source) override;
 
+    void parameterChanged (const juce::String& parameterID, float newValue) override;
+
     void setSlot (int logicalIndex);
     int  getSlot() const noexcept { return currentLogicalIndex; }
 
@@ -43,19 +46,39 @@ private:
     // A TextButton that also fires a callback on double-click. Used by the
     // Match and Offset buttons, which have single-click and double-click
     // actions with different meanings.
-    class DoubleClickableButton : public juce::TextButton
+    class DoubleClickableButton : public juce::TextButton,
+                                  private juce::Timer
     {
     public:
         using juce::TextButton::TextButton;
 
+        std::function<void()> onSingleClick;
         std::function<void()> onDoubleClick;
 
         void mouseDoubleClick (const juce::MouseEvent& e) override
         {
             juce::ignoreUnused (e);
 
+            // A double-click cancels the pending single-click action.
+            stopTimer();
+
             if (onDoubleClick != nullptr)
                 onDoubleClick();
+        }
+
+        void clicked() override
+        {
+            // Defer the single-click so a quick second click can cancel it
+            // and be treated as a double-click instead.
+            startTimer (juce::MouseEvent::getDoubleClickTimeout());
+        }
+
+        void timerCallback() override
+        {
+            stopTimer();
+
+            if (onSingleClick != nullptr)
+                onSingleClick();
         }
     };
 
@@ -82,11 +105,13 @@ private:
     void setMatchEnabled (bool shouldMatch);
     void updateMatchButtonText();
     void updateMatchButtonPulse();
+    void updateSyncButtonPulse();
 
     void onOffsetButtonClicked();
     void onOffsetButtonDoubleClicked();
     void updateOffsetButtonState();
     void updateOffsetTooltip();
+    juce::RangedAudioParameter* activeOffsetParam() const noexcept;
 
     bool isNoSlotMode() const;
 
@@ -110,8 +135,9 @@ private:
     juce::TextButton addButton { "Add +" };
     juce::TextButton loopButton { "Loop" };
     juce::TextButton followButton { "Follow" };
+    juce::TextButton autoSyncButton { "A" };
     DoubleClickableButton matchButton;
-    DoubleClickableButton offsetButton { "Offset" };
+    DoubleClickableButton offsetButton { "Sync" };
     GainSlider gainSlider;
   
     juce::Label  gainLabel;
@@ -124,6 +150,7 @@ private:
     juce::RangedAudioParameter* currentFollowParam = nullptr;
     juce::RangedAudioParameter* currentMatchParam = nullptr;
     juce::RangedAudioParameter* currentOffsetParam = nullptr;
+    juce::RangedAudioParameter* currentManualOffsetParam = nullptr;
 
     std::unique_ptr<WaveformView> waveform;
 
@@ -138,6 +165,7 @@ private:
     bool   isLearning = false;
     double learningEndMs = 0.0;
     double learningPulseStartMs = 0.0;
+    double syncPulseStartMs = 0.0;
     double learningAccum = 0.0;
     int    learningSamples = 0;
     bool   learningAutoEngage = true;

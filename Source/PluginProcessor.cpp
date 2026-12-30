@@ -1,5 +1,6 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include "AutoSync.h"
 
 ReferenceMaxAudioProcessor::ReferenceMaxAudioProcessor()
     : AudioProcessor (BusesProperties()
@@ -19,8 +20,9 @@ ReferenceMaxAudioProcessor::ReferenceMaxAudioProcessor()
         slots[(size_t) i]->addChangeListener (this);
         gainParams[(size_t) i]   = apvts.getRawParameterValue ("gain_" + juce::String (i + 1));
         followParams[(size_t) i] = apvts.getRawParameterValue ("follow_" + juce::String (i + 1));
-        offsetParams[(size_t) i] = apvts.getRawParameterValue ("follow_offset_" + juce::String (i + 1));
-        matchParams[(size_t) i]  = apvts.getRawParameterValue ("match_" + juce::String (i + 1));
+        offsetParams[(size_t) i]       = apvts.getRawParameterValue ("follow_offset_" + juce::String (i + 1));
+        manualOffsetParams[(size_t) i] = apvts.getRawParameterValue ("follow_offset_manual_" + juce::String (i + 1));
+        matchParams[(size_t) i]        = apvts.getRawParameterValue ("match_" + juce::String (i + 1));
     }
 
     matchTargetParam = apvts.getRawParameterValue ("match_target_lufs");
@@ -38,6 +40,7 @@ ReferenceMaxAudioProcessor::ReferenceMaxAudioProcessor()
     monoParam   = apvts.getRawParameterValue ("mono");
     swapLRParam = apvts.getRawParameterValue ("swap_lr");
     sidesParam = apvts.getRawParameterValue ("sides");
+    autoSyncParam = apvts.getRawParameterValue ("auto_sync");
     autoPauseMinutesParam = apvts.getRawParameterValue ("session_auto_pause_minutes");
 
     apvts.addParameterListener ("listen_mode", this);
@@ -49,6 +52,7 @@ ReferenceMaxAudioProcessor::ReferenceMaxAudioProcessor()
     apvts.addParameterListener ("mono", this);
     apvts.addParameterListener ("swap_lr", this);
     apvts.addParameterListener ("sides", this);
+    apvts.addParameterListener ("auto_sync", this);
     apvts.addParameterListener ("session_auto_pause_minutes", this);
 
     for (int i = 0; i < maxReferenceSlots; ++i)
@@ -135,6 +139,7 @@ ReferenceMaxAudioProcessor::~ReferenceMaxAudioProcessor()
     apvts.removeParameterListener ("mono", this);
     apvts.removeParameterListener ("swap_lr", this);
     apvts.removeParameterListener ("sides", this);
+    apvts.removeParameterListener ("auto_sync", this);
     apvts.removeParameterListener ("session_auto_pause_minutes", this);
 
     for (int i = 0; i < maxReferenceSlots; ++i)
@@ -410,6 +415,11 @@ juce::AudioProcessorValueTreeState::ParameterLayout ReferenceMaxAudioProcessor::
     "Sides",
     false));
 
+    layout.add (std::make_unique<juce::AudioParameterBool> (
+    juce::ParameterID { "auto_sync", 1 },
+    "Auto Sync",
+    true));
+
     layout.add (std::make_unique<juce::AudioParameterInt> (
         juce::ParameterID { "solo_slot", 1 },
         "Solo Slot",
@@ -443,6 +453,16 @@ juce::AudioProcessorValueTreeState::ParameterLayout ReferenceMaxAudioProcessor::
         layout.add (std::make_unique<juce::AudioParameterFloat> (
             juce::ParameterID { "follow_offset_" + juce::String (i + 1), 1 },
             "Ref " + juce::String (i + 1) + " Offset",
+            juce::NormalisableRange<float> (-120.0f, 120.0f, 0.001f),
+            0.0f,
+            juce::AudioParameterFloatAttributes().withLabel ("s")));
+    }
+
+    for (int i = 0; i < maxReferenceSlots; ++i)
+    {
+        layout.add (std::make_unique<juce::AudioParameterFloat> (
+            juce::ParameterID { "follow_offset_manual_" + juce::String (i + 1), 1 },
+            "Ref " + juce::String (i + 1) + " Manual Offset",
             juce::NormalisableRange<float> (-120.0f, 120.0f, 0.001f),
             0.0f,
             juce::AudioParameterFloatAttributes().withLabel ("s")));
@@ -574,6 +594,15 @@ void ReferenceMaxAudioProcessor::prepareToPlay (double sampleRate, int samplesPe
     analyserScratch.setSize (numChannels,
                               juce::jmax (1, samplesPerBlock),
                               false, true, true);
+
+    autoSyncCaptureSampleRate = (int) juce::roundToInt (sampleRate);
+    autoSyncCaptureLength.store (
+        juce::jmax (1, (int) juce::roundToInt (autoSyncCaptureSeconds * sampleRate)));
+    autoSyncCaptureBuffer.setSize (1, autoSyncCaptureLength.load(),
+                                    false, true, true);
+    autoSyncCaptureBuffer.clear();
+    autoSyncCaptureWrite.store (0);
+    autoSyncCaptureActive.store (false);                          
 
     // ---- One-block input delay (existing) ----
     inputDelayBuffer.setSize (numChannels,
@@ -752,6 +781,8 @@ void ReferenceMaxAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
     // Push the host's incoming audio into the input ring.
     pushInputRing (buffer, n);
 
+    advanceAutoSyncCapture (buffer, n);
+
     // Process every full block currently available in the input ring.
     // Usually this runs once per call (if n == processingBlockSize) or
     // not at all (if n < processingBlockSize and we're still filling).
@@ -793,6 +824,242 @@ void ReferenceMaxAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
     // first few blocks of a session the output ring is empty and we
     // output silence — that's the one-block latency.
     pullOutputRing (buffer, n);
+}
+
+void ReferenceMaxAudioProcessor::advanceAutoSyncCapture (
+    const juce::AudioBuffer<float>& buffer, int n) noexcept
+{
+    if (! autoSyncCaptureActive.load())
+        return;
+
+    const int len  = autoSyncCaptureLength.load();
+    const int pos  = autoSyncCaptureWrite.load();
+
+    if (pos >= len)
+    {
+        // Capture complete — flag it, the message thread picks it up.
+        autoSyncCaptureActive.store (false);
+        return;
+    }
+
+    // Record the DAW transport position that the capture's first sample
+    // corresponds to. The correlator must use the *start* of the capture,
+    // not the position at the end of the capture window — otherwise the
+    // computed offset is wrong by the whole capture duration.
+    if (pos == 0)
+    {
+        double startSeconds = -1.0;
+
+        if (auto* ph = getPlayHead())
+        {
+            auto info = ph->getPosition();
+            if (info.hasValue())
+                if (auto t = info->getTimeInSeconds())
+                    startSeconds = *t;
+        }
+
+        autoSyncCaptureStartSeconds.store (startSeconds);
+    }
+
+    const int chans = juce::jmin (buffer.getNumChannels(),
+                                  autoSyncCaptureBuffer.getNumChannels());
+    const int toCopy = juce::jmin (n, len - pos);
+
+    // Mix to mono (mean of channels) into the capture buffer.
+    auto* dst = autoSyncCaptureBuffer.getWritePointer (0);
+    for (int s = 0; s < toCopy; ++s)
+    {
+        float sum = 0.0f;
+        for (int ch = 0; ch < chans; ++ch)
+            sum += buffer.getReadPointer (ch)[s];
+        dst[pos + s] = sum / (float) juce::jmax (1, chans);
+    }
+
+    autoSyncCaptureWrite.store (pos + toCopy);
+
+    if (pos + toCopy >= len)
+        autoSyncCaptureActive.store (false);
+}
+
+void ReferenceMaxAudioProcessor::startAutoSync()
+{
+    if (autoSyncCaptureActive.load())
+        return;   // already capturing
+
+    autoSyncCaptureWrite.store (0);
+    autoSyncCaptureBuffer.clear();
+    autoSyncCaptureStartSeconds.store (-1.0);
+    autoSyncLastRunValid.store (false);
+    autoSyncCaptureActive.store (true);
+}
+
+void ReferenceMaxAudioProcessor::finishAutoSync (int captureSampleRate)
+{
+    if (autoSyncCaptureActive.load())
+        return;
+
+    if (autoSyncLastRunValid.load())
+        return;
+
+    if (autoSyncJobInFlight.load())
+        return;
+
+    const int len = autoSyncCaptureLength.load();
+    const int written = autoSyncCaptureWrite.load();
+
+    if (written < len)
+        return;
+
+    const int slotIndex = getSoloSlot();
+    auto& refSlot = *slots[(size_t) physicalIndexFor (slotIndex)];
+
+    if (! refSlot.isLoaded())
+        return;
+
+    const auto refFile = refSlot.getFile();
+
+    if (! refFile.existsAsFile())
+        return;
+
+    const double dawPos = autoSyncCaptureStartSeconds.load();
+
+    if (dawPos < 0.0)
+        return;
+
+    // Snapshot the capture buffer, because the audio thread will overwrite
+    // it on the next auto-sync. We copy it now on the message thread (fast
+    // — 8 s × 48 kHz is only 384 k floats = 1.5 MB), then hand it to the
+    // worker.
+    juce::AudioBuffer<float> captureCopy;
+    captureCopy.makeCopyOf (autoSyncCaptureBuffer, false);
+
+    autoSyncJobInFlight.store (true);
+
+    struct AutoSyncJob : juce::ThreadPoolJob
+    {
+        AutoSyncJob (ReferenceMaxAudioProcessor& p,
+                     juce::AudioBuffer<float> capture,
+                     juce::File file,
+                     int captureSR,
+                     double dawPos)
+            : juce::ThreadPoolJob ("AutoSync"),
+              processor (p),
+              captureBuffer (std::move (capture)),
+              referenceFile (std::move (file)),
+              sampleRate (captureSR),
+              dawPosition (dawPos)
+        {}
+
+        JobStatus runJob() override
+        {
+            // Read the entire reference directly from disk with a
+            // fresh AudioFormatReader — independent of the slot's
+            // AudioTransportSource, so no audio-thread lock is touched.
+            juce::AudioFormatManager fm;
+            fm.registerBasicFormats();
+
+            std::unique_ptr<juce::AudioFormatReader> reader (fm.createReaderFor (referenceFile));
+
+            if (reader == nullptr)
+            {
+                processor.autoSyncJobInFlight.store (false);
+                return jobHasFinished;
+            }
+
+            const int numSamples = (int) juce::jmin (
+                (juce::int64) (reader->lengthInSamples),
+                (juce::int64) juce::roundToInt (
+                    reader->sampleRate * 600.0));   // cap at 10 min
+
+            juce::AudioBuffer<float> refBuffer (1, numSamples);
+            refBuffer.clear();
+
+            // Read in chunks — one big read() can stall on slow disks.
+            juce::AudioBuffer<float> chunk (reader->numChannels, 65536);
+            int destPos = 0;
+
+            while (destPos < numSamples)
+            {
+                const int toRead = juce::jmin (65536, numSamples - destPos);
+                chunk.clear();
+                reader->read (&chunk, 0, toRead, destPos, true, true);
+
+                // Mix to mono into refBuffer.
+                auto* dst = refBuffer.getWritePointer (0);
+                for (int s = 0; s < toRead; ++s)
+                {
+                    float sum = 0.0f;
+                    for (int ch = 0; ch < chunk.getNumChannels(); ++ch)
+                        sum += chunk.getReadPointer (ch)[s];
+                    dst[destPos + s] = sum / (float) juce::jmax (1, chunk.getNumChannels());
+                }
+
+                destPos += toRead;
+            }
+
+            // Now run the correlator. The reference was read at its own
+            // native rate, so pass both rates so the correlation resamples
+            // them to a common rate before matching.
+            const double refSampleRate = reader->sampleRate;
+
+            auto result = AutoSync::findOffsetSeconds (captureBuffer, refBuffer,
+                                                       (double) sampleRate,
+                                                       refSampleRate,
+                                                       dawPosition);
+
+            processor.storeAutoSyncResult (result);
+
+            processor.autoSyncJobInFlight.store (false);
+            return jobHasFinished;
+        }
+
+        ReferenceMaxAudioProcessor& processor;
+        juce::AudioBuffer<float> captureBuffer;
+        juce::File referenceFile;
+        int sampleRate = 0;
+        double dawPosition = 0.0;
+    };
+
+    loadPool.addJob (new AutoSyncJob (*this, std::move (captureCopy),
+                                      refFile, captureSampleRate, dawPos),
+                     true);
+}
+
+void ReferenceMaxAudioProcessor::storeAutoSyncResult (const AutoSync::Result& result)
+{
+    // Called from the worker thread — but this method is executed
+    // synchronously from the job, then the message thread picks up
+    // `autoSyncLastRunValid` on its next timer tick. Use atomics so the
+    // handoff is safe.
+    autoSyncLastOffsetSeconds.store ((float) result.offsetSeconds);
+    autoSyncLastConfidence.store (result.confidence);
+    autoSyncLastRunValid.store (true);
+
+    // Also queue the write to the follow_offset parameter — that has to
+    // happen on the message thread because it notifies the host.
+    juce::MessageManager::callAsync (
+        [this, offset = result.offsetSeconds, valid = result.valid]()
+        {
+            if (! valid)
+                return;
+
+            const int slotIndex = getSoloSlot();
+            const int slotParamNum = physicalIndexFor (slotIndex) + 1;
+            const juce::String id = "follow_offset_" + juce::String (slotParamNum);
+
+            if (auto* p = apvts.getParameter (id))
+            {
+                const auto& range = p->getNormalisableRange();
+                const float clamped = juce::jlimit ((float) range.start,
+                                                    (float) range.end,
+                                                    (float) offset);
+                const float norm = range.convertTo0to1 (clamped);
+
+                p->beginChangeGesture();
+                p->setValueNotifyingHost (norm);
+                p->endChangeGesture();
+            }
+        });
 }
 
 void ReferenceMaxAudioProcessor::pushInputRing (const juce::AudioBuffer<float>& src,
@@ -1093,7 +1360,8 @@ dawLufsMeter.pushSamples (buffer, 0, n);
 
             if (soloRefSlot.isFollowMode() && dawPositionSeconds >= 0.0)
             {
-                const double offset = (double) offsetParams[(size_t) soloPhysical]->load();
+                const auto& offsetSource = isAutoSyncMode() ? offsetParams : manualOffsetParams;
+                const double offset = (double) offsetSource[(size_t) soloPhysical]->load();
                 soloRefSlot.setFollowTargetSeconds (dawPositionSeconds - offset);
             }
 

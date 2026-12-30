@@ -78,6 +78,8 @@ target_sources(SvarogReferencerPlus
         Source/SessionTimer.cpp
         Source/SessionStrip.h       # <-- ADDED
         Source/SessionStrip.cpp     # <-- ADDED
+        Source/AutoSync.cpp          # <-- add this
+        Source/AutoSync.h            # <-- and the header, optional but tidy
 )
 
 juce_add_binary_data(SvarogReferencerPlus_Assets
